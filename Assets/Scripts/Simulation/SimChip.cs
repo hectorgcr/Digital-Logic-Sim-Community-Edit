@@ -149,6 +149,31 @@ namespace DLS.Simulation
 			return false;
 		}
 
+		internal static void TryGetCacheStatus(string name, out bool found, out bool isCacheable, out FlatLUT flatLut)
+		{
+			if (!string.IsNullOrEmpty(name))
+			{
+				lock (cacheLock)
+				{
+					if (combinationalChipCaches.TryGetValue(name, out CacheEntry entry))
+					{
+						found = true;
+						isCacheable = entry.IsCacheable;
+						if (entry.IsCacheable && entry.LruNode != null)
+						{
+							lutLru.Remove(entry.LruNode);
+							lutLru.AddFirst(entry.LruNode);
+						}
+						flatLut = entry.IsCacheable ? entry.Lut : default;
+						return;
+					}
+				}
+			}
+			found = false;
+			isCacheable = false;
+			flatLut = default;
+		}
+
 		public static bool TryEstimateLutByteSize(int inputBits, int outputPinCount, out long bytes)
 		{
 			bytes = 0;
@@ -279,7 +304,7 @@ namespace DLS.Simulation
 				SimChip[] rebuilt = Simulator.BuildSubChipsForExistingChip(this, desc, library);
 				SubChips = rebuilt;
 				subChipByID = null;
-				Simulator.OrderSingleChip(this);
+				Simulator.OrderSubChipsUnchecked(this);
 				SubChipsBuilt = true;
 				System.Threading.Interlocked.Increment(ref subChipVersion);
 			}

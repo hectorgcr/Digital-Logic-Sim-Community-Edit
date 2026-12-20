@@ -21,6 +21,8 @@ namespace DLS.Simulation
 	{
 		// Used to temporarily pause cache use when a chip is viewed or certain interfaces are open.
 		public static bool useCaching = true;
+		// Feature flag enabling the flat SoA CompiledSim engine (Project.cs currently keeps SimChip for View mode and live UI editing).
+		public static bool useCompiledSim = true;
 		public static readonly Random rng = new();
 		static readonly Stopwatch stopwatch = Stopwatch.StartNew();
 		public static int stepsPerClockTransition;
@@ -826,6 +828,11 @@ namespace DLS.Simulation
 		public static void OrderSingleChip(SimChip chip)
 		{
 			if (chip == null || !chip.SubChipsBuilt) return;
+			OrderSubChipsUnchecked(chip);
+		}
+
+		internal static void OrderSubChipsUnchecked(SimChip chip)
+		{
 			StepChipReorder(chip);
 			chip.ResetReceivedFlagsOnAllPins();
 		}

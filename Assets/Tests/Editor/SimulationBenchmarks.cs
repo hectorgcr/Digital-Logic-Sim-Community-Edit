@@ -109,6 +109,19 @@ namespace DLS.Tests.Editor
 			sw.Stop();
 			long memAfter = GC.GetTotalMemory(true);
 			TestContext.WriteLine($"[BENCH] 18-bit 4-out LUT build: {sw.Elapsed.TotalMilliseconds:F2} ms, memDelta={(memAfter - memBefore) / (1024.0 * 1024.0):F2} MiB");
+
+			// 6. T11 CompiledSim (SoA full-step) benchmarks
+			BenchCompiled("CompiledSim RAM-sync (no LUT)", library.GetChipDescription("RAM-sync"), library, 1000, audio, useLutCollapse: false, eventDriven: false);
+			BenchCompiled("CompiledSim RAM-sync (LUT)", library.GetChipDescription("RAM-sync"), library, 1000, audio, useLutCollapse: true, eventDriven: false);
+			BenchCompiled("CompiledSim 16x RAM-sync (no LUT)", ram16, library, 50, audio, useLutCollapse: false, eventDriven: false);
+			BenchCompiled("CompiledSim 16x RAM-sync (LUT)", ram16, library, 50, audio, useLutCollapse: true, eventDriven: false);
+
+			SubChipDescription[] ram64Subs = Enumerable.Range(0, 64)
+				.Select(i => TestCircuitHelper.Sub("RAM-sync", i + 1))
+				.ToArray();
+			ChipDescription ram64 = TestCircuitHelper.MakeCustomChip("BENCH_RAM64", null, null, ram64Subs, null);
+			BenchCompiled("CompiledSim 64x RAM-sync (no LUT)", ram64, library, 10, audio, useLutCollapse: false, eventDriven: false);
+			BenchCompiled("CompiledSim 64x RAM-sync (LUT)", ram64, library, 10, audio, useLutCollapse: true, eventDriven: false);
 		}
 
 		static void BenchBuildAndStep(string label, ChipDescription desc, ChipLibrary library, int steps, SimAudio audio)
@@ -132,6 +145,32 @@ namespace DLS.Tests.Editor
 
 			double usPerStep = swStep.Elapsed.TotalMilliseconds * 1000.0 / steps;
 			TestContext.WriteLine($"[BENCH] {label}: build={swBuild.Elapsed.TotalMilliseconds:F2} ms, memDelta={(memAfter - memBefore) / (1024.0 * 1024.0):F2} MiB, step={usPerStep:F2} us/step ({steps} steps), alloc={allocAfter - allocBefore} B");
+		}
+
+		static void BenchCompiled(string label, ChipDescription desc, ChipLibrary library, int steps, SimAudio audio, bool useLutCollapse, bool eventDriven)
+		{
+			SimChip.ClearCombinationalCaches();
+			Simulator.Reset();
+			long memBefore = GC.GetTotalMemory(true);
+			Stopwatch swBuild = Stopwatch.StartNew();
+			CompiledSim sim = CompiledSim.Compile(desc, library, useLutCollapse: useLutCollapse);
+			sim.UseEventDriven = eventDriven;
+			swBuild.Stop();
+			long memAfter = GC.GetTotalMemory(true);
+
+			// Warmup
+			sim.Step(audio);
+			sim.Step(audio);
+
+			long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+			Stopwatch swStep = Stopwatch.StartNew();
+			for (int i = 0; i < steps; i++) sim.Step(audio);
+			swStep.Stop();
+			long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+
+			double usPerStep = swStep.Elapsed.TotalMilliseconds * 1000.0 / steps;
+			// Subtract Stopwatch allocation (40 B) if comparing against GC.GetAllocatedBytesForCurrentThread inside tests
+			TestContext.WriteLine($"[BENCH] {label}: nodes={sim.ChipCount}, pins={sim.PinCount}, luts={sim.Luts.Length}, build={swBuild.Elapsed.TotalMilliseconds:F2} ms, memDelta={(memAfter - memBefore) / (1024.0 * 1024.0):F2} MiB, step={usPerStep:F2} us/step ({steps} steps), alloc={allocAfter - allocBefore} B");
 		}
 	}
 }

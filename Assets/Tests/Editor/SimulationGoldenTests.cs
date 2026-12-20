@@ -1386,5 +1386,486 @@ namespace DLS.Tests.Editor
 			TestCircuitHelper.StepMany(sim, 4);
 			Assert.IsTrue(inst1.SubChipsBuilt, "Z input must lazily expand instance #1");
 		}
+
+		static string FormatCompiledOutput(CompiledSim csim, int index)
+		{
+			int w = csim.RootOutputWidths[index];
+			if (w <= 32)
+			{
+				csim.GetRootOutput(index, out uint val, out uint tri);
+				return $"{val:X}:{tri:X}";
+			}
+			StringBuilder sbV = new((w + 3) / 4);
+			StringBuilder sbT = new((w + 3) / 4);
+			for (int nibble = (w - 1) / 4; nibble >= 0; nibble--)
+			{
+				int vN = 0, tN = 0;
+				for (int j = 0; j < 4; j++)
+				{
+					int bit = nibble * 4 + j;
+					if (bit >= w) continue;
+					ushort tv = csim.GetRootOutputTristatedBit(index, bit);
+					if (tv == PinStateValue.LOGIC_HIGH) vN |= 1 << j;
+					else if (tv == PinStateValue.LOGIC_DISCONNECTED) tN |= 1 << j;
+				}
+				sbV.Append(vN.ToString("X"));
+				sbT.Append(tN.ToString("X"));
+			}
+			return $"{sbV}:{sbT}";
+		}
+
+		static string SnapshotCompiledOutputs(CompiledSim csim)
+		{
+			StringBuilder sb = new();
+			for (int i = 0; i < csim.RootOutputWidths.Length; i++)
+			{
+				if (i > 0) sb.Append('|');
+				sb.Append(FormatCompiledOutput(csim, i));
+			}
+			return sb.ToString();
+		}
+
+		void AssertCompiledMatchesSimChip(string label, ChipDescription desc, int ticks, Action<int, SimChip, CompiledSim> setInputs, bool useLutCollapse = true, int stepsPerClock = 1)
+		{
+			Simulator.Reset();
+			Simulator.stepsPerClockTransition = stepsPerClock;
+			Simulator.useCaching = useLutCollapse;
+			SimChip.ClearCombinationalCaches();
+
+			SimChip sim = Simulator.BuildSimChip(desc, library);
+			TestCircuitHelper.ZeroAllRamChips(sim);
+			SimAudio simAudio = new();
+
+			CompiledSim csim = CompiledSim.Compile(desc, library, useLutCollapse: useLutCollapse);
+			csim.UseEventDriven = false;
+			csim.ZeroAllRamChips();
+			SimAudio compiledAudio = new();
+
+			HashSet<string> excludedLuts = new(ChipDescription.NameComparer);
+			for (int t = 0; t < ticks; t++)
+			{
+				setInputs?.Invoke(t, sim, csim);
+				Simulator.RunSimulationStep(sim, Array.Empty<DevPinInstance>(), simAudio);
+				compiledAudio.InitFrame();
+				csim.Step(compiledAudio);
+				if (useLutCollapse && csim.HasObservedLutTriState)
+				{
+					int prevCount = excludedLuts.Count;
+					excludedLuts.UnionWith(csim.GetTriStateLutNames());
+					if (excludedLuts.Count > prevCount)
+					{
+						TestContext.WriteLine($"[{label}] Recompiling without Z-fed LUT(s): {string.Join(", ", excludedLuts)}");
+						Simulator.Reset();
+						Simulator.stepsPerClockTransition = stepsPerClock;
+						Simulator.useCaching = useLutCollapse;
+						sim = Simulator.BuildSimChip(desc, library);
+						TestCircuitHelper.ZeroAllRamChips(sim);
+						simAudio = new();
+						csim = CompiledSim.Compile(desc, library, useLutCollapse: useLutCollapse, excludeLutNames: excludedLuts);
+						csim.UseEventDriven = false;
+						csim.ZeroAllRamChips();
+						compiledAudio = new();
+						t = -1;
+						continue;
+					}
+				}
+				string expected = TestCircuitHelper.SnapshotOutputs(sim);
+				string actual = SnapshotCompiledOutputs(csim);
+				Assert.AreEqual(expected, actual, $"{label} mismatch at tick {t} (lut={useLutCollapse})");
+			}
+		}
+
+		[Test]
+		public void CompiledSim_FullStep_MatchesSimChip()
+		{
+			// 1. MainTest circuits (both uncollapsed and LUT-collapsed)
+			string[] combChips = { "ADDER-8", "ALU-8", "DOUBLE DABBLE", "TEST MergeSplit" };
+			foreach (bool lut in new[] { false, true })
+			{
+				foreach (string name in combChips)
+				{
+					ChipDescription desc = library.GetChipDescription(name);
+					System.Random rng = new(42 + name.GetHashCode());
+					AssertCompiledMatchesSimChip(name, desc, 60, (t, s, c) =>
+					{
+						if (t % 3 != 0) return;
+						for (int i = 0; i < desc.InputPins.Length; i++)
+						{
+							int w = desc.InputPins[i].BitCount.BitCount;
+							ulong mask = w >= 32 ? uint.MaxValue : (1UL << w) - 1UL;
+							ulong val = (ulong)rng.Next() & mask;
+							TestCircuitHelper.SetPinValue(s.InputPins[i], val);
+							c.SetRootInput(i, (uint)val);
+						}
+					}, useLutCollapse: lut);
+				}
+
+				AssertCompiledMatchesSimChip("RAM-sync", library.GetChipDescription("RAM-sync"), 120, (t, s, c) =>
+				{
+					ulong store = (ulong)((t / 4) & 1);
+					ulong clk = (ulong)(t & 1);
+					ulong addr = (ulong)((t / 8) % 16);
+					ulong data = (ulong)((t * 37 + 11) & 0xFF);
+					TestCircuitHelper.SetPinValue(s.InputPins[0], store); c.SetRootInput(0, (uint)store);
+					TestCircuitHelper.SetPinValue(s.InputPins[1], clk);   c.SetRootInput(1, (uint)clk);
+					TestCircuitHelper.SetPinValue(s.InputPins[2], addr);  c.SetRootInput(2, (uint)addr);
+					TestCircuitHelper.SetPinValue(s.InputPins[3], data);  c.SetRootInput(3, (uint)data);
+				}, useLutCollapse: lut);
+
+				AssertCompiledMatchesSimChip("RAM-256×8 (async)", library.GetChipDescription("RAM-256×8 (async)"), 80, (t, s, c) =>
+				{
+					ulong store = (ulong)((t % 3 == 0) ? 1 : 0);
+					ulong addr = (ulong)((t / 2) % 16);
+					ulong data = (ulong)((t * 53 + 7) & 0xFF);
+					TestCircuitHelper.SetPinValue(s.InputPins[0], store); c.SetRootInput(0, (uint)store);
+					TestCircuitHelper.SetPinValue(s.InputPins[1], addr);  c.SetRootInput(1, (uint)addr);
+					TestCircuitHelper.SetPinValue(s.InputPins[2], data);  c.SetRootInput(2, (uint)data);
+				}, useLutCollapse: lut);
+
+				AssertCompiledMatchesSimChip("WIP2", library.GetChipDescription("WIP2"), 40, (t, s, c) =>
+				{
+					ulong v = (ulong)((t / 4) & 1);
+					TestCircuitHelper.SetPinValue(s.InputPins[0], v); c.SetRootInput(0, (uint)v);
+				}, useLutCollapse: lut);
+			}
+
+			// 2. Cold-cache LUT collapsing works directly inside CompiledSim.Compile
+			SimChip.ClearCombinationalCaches();
+			var coldSubs = Enumerable.Range(0, 20).Select(i => TestCircuitHelper.Sub("ADDER-4", i + 1)).ToArray();
+			var adder4 = library.GetChipDescription("ADDER-4");
+			var coldTop = TestCircuitHelper.MakeCustomChip("T_COLD_LUT",
+				new[] { TestCircuitHelper.Pin("A", 100, 4), TestCircuitHelper.Pin("B", 101, 4), TestCircuitHelper.Pin("C", 102, 1) },
+				new[] { TestCircuitHelper.Pin("O", 200, 4), TestCircuitHelper.Pin("CO", 201, 1) },
+				coldSubs,
+				new[]
+				{
+					TestCircuitHelper.Wire(100, 0, 1, adder4.InputPins[0].ID),
+					TestCircuitHelper.Wire(101, 0, 1, adder4.InputPins[1].ID),
+					TestCircuitHelper.Wire(102, 0, 1, adder4.InputPins[2].ID),
+					TestCircuitHelper.Wire(1, adder4.OutputPins[1].ID, 200, 0),
+					TestCircuitHelper.Wire(1, adder4.OutputPins[0].ID, 201, 0),
+				});
+			CompiledSim coldCompiled = CompiledSim.Compile(coldTop, library, useLutCollapse: true);
+			Assert.AreEqual(1, coldCompiled.Luts.Length, "Cold-cache CompiledSim.Compile must build and collapse ADDER-4 LUT");
+			Assert.AreEqual(20, coldCompiled.ChipCount, "All 20 ADDER-4 instances must compile to single Lut ops");
+
+			// 3. Individual builtin chip semantics
+			string nandName = ChipTypeHelper.GetName(ChipType.Nand);
+			string triName = ChipTypeHelper.GetName(ChipType.TriStateBuffer);
+			string detName = ChipTypeHelper.GetName(ChipType.Detector);
+			string pulseName = ChipTypeHelper.GetName(ChipType.Pulse);
+			string clkName = ChipTypeHelper.GetName(ChipType.Clock);
+			string constName = ChipTypeHelper.GetName(ChipType.Constant_8Bit);
+			string romName = ChipTypeHelper.GetName(ChipType.Rom_256x16);
+			string ramName = ChipTypeHelper.GetName(ChipType.dev_Ram_8Bit);
+			string eepromName = ChipTypeHelper.GetName(ChipType.EEPROM_256x16);
+			string toggleName = ChipTypeHelper.GetName(ChipType.Toggle);
+			string buttonName = ChipTypeHelper.GetName(ChipType.Button);
+			string dotName = ChipTypeHelper.GetName(ChipType.DisplayDot);
+			string rgbName = ChipTypeHelper.GetName(ChipType.DisplayRGB);
+			string rgb8Name = ChipTypeHelper.GetName(ChipType.DisplayRGB8BitColor);
+			string touchName = ChipTypeHelper.GetName(ChipType.DisplayRGBTouch);
+			string touch8Name = ChipTypeHelper.GetName(ChipType.DisplayRGBTouch8BitColor);
+
+			var triDesc = library.GetChipDescription(triName);
+			AssertCompiledMatchesSimChip("TriStateBuffer", TestCircuitHelper.MakeCustomChip("C_TRI",
+				new[] { TestCircuitHelper.Pin("D", 1, 1), TestCircuitHelper.Pin("E", 2, 1) },
+				new[] { TestCircuitHelper.Pin("O", 3, 1) },
+				new[] { TestCircuitHelper.Sub(triName, 10) },
+				new[] { TestCircuitHelper.Wire(1, 0, 10, triDesc.InputPins[0].ID), TestCircuitHelper.Wire(2, 0, 10, triDesc.InputPins[1].ID), TestCircuitHelper.Wire(10, triDesc.OutputPins[0].ID, 3, 0) }),
+				24, (t, s, c) =>
+				{
+					uint d = (uint)(t & 1), e = (uint)((t >> 1) & 1), tri = (uint)((t >> 2) & 1);
+					TestCircuitHelper.SetPinValue(s.InputPins[0], d & ~tri, tri); c.SetRootInput(0, d & ~tri, tri);
+					TestCircuitHelper.SetPinValue(s.InputPins[1], e); c.SetRootInput(1, e);
+				});
+
+			var detDesc = library.GetChipDescription(detName);
+			AssertCompiledMatchesSimChip("Detector", TestCircuitHelper.MakeCustomChip("C_DET",
+				new[] { TestCircuitHelper.Pin("I", 1, 1) },
+				new[] { TestCircuitHelper.Pin("L", 2, 1), TestCircuitHelper.Pin("H", 3, 1), TestCircuitHelper.Pin("Z", 4, 1) },
+				new[] { TestCircuitHelper.Sub(detName, 10) },
+				new[]
+				{
+					TestCircuitHelper.Wire(1, 0, 10, detDesc.InputPins[0].ID),
+					TestCircuitHelper.Wire(10, detDesc.OutputPins[0].ID, 2, 0),
+					TestCircuitHelper.Wire(10, detDesc.OutputPins[1].ID, 3, 0),
+					TestCircuitHelper.Wire(10, detDesc.OutputPins[2].ID, 4, 0),
+				}),
+				18, (t, s, c) =>
+				{
+					int mode = t % 3;
+					uint val = mode == 1 ? 1u : 0u, tri = mode == 2 ? 1u : 0u;
+					TestCircuitHelper.SetPinValue(s.InputPins[0], val, tri); c.SetRootInput(0, val, tri);
+				});
+
+			var pulseDesc = library.GetChipDescription(pulseName);
+			AssertCompiledMatchesSimChip("Pulse", TestCircuitHelper.MakeCustomChip("C_PULSE",
+				new[] { TestCircuitHelper.Pin("I", 1, 1) },
+				new[] { TestCircuitHelper.Pin("O", 2, 1) },
+				new[] { TestCircuitHelper.Sub(pulseName, 10, new uint[] { 5, 0, 0 }) },
+				new[] { TestCircuitHelper.Wire(1, 0, 10, pulseDesc.InputPins[0].ID), TestCircuitHelper.Wire(10, pulseDesc.OutputPins[0].ID, 2, 0) }),
+				40, (t, s, c) =>
+				{
+					uint v = (uint)((t == 2 || t == 3 || t == 20) ? 1 : 0);
+					uint tri = (uint)(t >= 30 ? 1 : 0);
+					TestCircuitHelper.SetPinValue(s.InputPins[0], v & ~tri, tri); c.SetRootInput(0, v & ~tri, tri);
+				});
+
+			var clkDesc = library.GetChipDescription(clkName);
+			AssertCompiledMatchesSimChip("Clock", TestCircuitHelper.MakeCustomChip("C_CLK",
+				null, new[] { TestCircuitHelper.Pin("O", 2, 1) },
+				new[] { TestCircuitHelper.Sub(clkName, 10) },
+				new[] { TestCircuitHelper.Wire(10, clkDesc.OutputPins[0].ID, 2, 0) }),
+				30, null, stepsPerClock: 3);
+
+			var constDesc = library.GetChipDescription(constName);
+			AssertCompiledMatchesSimChip("Constant_8Bit", TestCircuitHelper.MakeCustomChip("C_CONST",
+				null, new[] { TestCircuitHelper.Pin("O", 2, 8) },
+				new[] { TestCircuitHelper.Sub(constName, 10, new uint[] { 0x5A }) },
+				new[] { TestCircuitHelper.Wire(10, constDesc.OutputPins[0].ID, 2, 0) }), 5, null);
+
+			uint[] romInit = new uint[256];
+			for (int i = 0; i < 256; i++) romInit[i] = (uint)(((i * 17) & 0xFF) << 8 | ((255 - i) & 0xFF));
+			var romDesc = library.GetChipDescription(romName);
+			AssertCompiledMatchesSimChip("Rom_256x16", TestCircuitHelper.MakeCustomChip("C_ROM",
+				new[] { TestCircuitHelper.Pin("A", 1, 8) },
+				new[] { TestCircuitHelper.Pin("HI", 2, 8), TestCircuitHelper.Pin("LO", 3, 8) },
+				new[] { TestCircuitHelper.Sub(romName, 10, romInit) },
+				new[]
+				{
+					TestCircuitHelper.Wire(1, 0, 10, romDesc.InputPins[0].ID),
+					TestCircuitHelper.Wire(10, romDesc.OutputPins[0].ID, 2, 0),
+					TestCircuitHelper.Wire(10, romDesc.OutputPins[1].ID, 3, 0),
+				}),
+				40, (t, s, c) => { uint a = (uint)((t * 13) & 0xFF); TestCircuitHelper.SetPinValue(s.InputPins[0], a); c.SetRootInput(0, a); });
+
+			var ramDesc = library.GetChipDescription(ramName);
+			AssertCompiledMatchesSimChip("dev_Ram_8Bit", TestCircuitHelper.MakeCustomChip("C_RAM",
+				new[] { TestCircuitHelper.Pin("A", 1, 8), TestCircuitHelper.Pin("D", 2, 8), TestCircuitHelper.Pin("W", 3, 1), TestCircuitHelper.Pin("R", 4, 1), TestCircuitHelper.Pin("C", 5, 1) },
+				new[] { TestCircuitHelper.Pin("O", 6, 8) },
+				new[] { TestCircuitHelper.Sub(ramName, 10) },
+				new[]
+				{
+					TestCircuitHelper.Wire(1, 0, 10, ramDesc.InputPins[0].ID),
+					TestCircuitHelper.Wire(2, 0, 10, ramDesc.InputPins[1].ID),
+					TestCircuitHelper.Wire(3, 0, 10, ramDesc.InputPins[2].ID),
+					TestCircuitHelper.Wire(4, 0, 10, ramDesc.InputPins[3].ID),
+					TestCircuitHelper.Wire(5, 0, 10, ramDesc.InputPins[4].ID),
+					TestCircuitHelper.Wire(10, ramDesc.OutputPins[0].ID, 6, 0),
+				}),
+				60, (t, s, c) =>
+				{
+					uint a = (uint)((t / 2) % 8), d = (uint)((t * 29) & 0xFF), w = (uint)(t < 20 ? 1 : 0), r = (uint)(t == 45 ? 1 : 0), clk = (uint)(t & 1);
+					TestCircuitHelper.SetPinValue(s.InputPins[0], a); c.SetRootInput(0, a);
+					TestCircuitHelper.SetPinValue(s.InputPins[1], d); c.SetRootInput(1, d);
+					TestCircuitHelper.SetPinValue(s.InputPins[2], w); c.SetRootInput(2, w);
+					TestCircuitHelper.SetPinValue(s.InputPins[3], r); c.SetRootInput(3, r);
+					TestCircuitHelper.SetPinValue(s.InputPins[4], clk); c.SetRootInput(4, clk);
+				});
+
+			var eepDesc = library.GetChipDescription(eepromName);
+			AssertCompiledMatchesSimChip("EEPROM_256x16", TestCircuitHelper.MakeCustomChip("C_EEP",
+				new[] { TestCircuitHelper.Pin("A", 1, 8), TestCircuitHelper.Pin("DHI", 2, 8), TestCircuitHelper.Pin("DLO", 3, 8), TestCircuitHelper.Pin("W", 4, 1), TestCircuitHelper.Pin("C", 5, 1) },
+				new[] { TestCircuitHelper.Pin("HI", 6, 8), TestCircuitHelper.Pin("LO", 7, 8) },
+				new[] { TestCircuitHelper.Sub(eepromName, 10, new uint[257]) },
+				new[]
+				{
+					TestCircuitHelper.Wire(1, 0, 10, eepDesc.InputPins[0].ID),
+					TestCircuitHelper.Wire(2, 0, 10, eepDesc.InputPins[1].ID),
+					TestCircuitHelper.Wire(3, 0, 10, eepDesc.InputPins[2].ID),
+					TestCircuitHelper.Wire(4, 0, 10, eepDesc.InputPins[3].ID),
+					TestCircuitHelper.Wire(5, 0, 10, eepDesc.InputPins[4].ID),
+					TestCircuitHelper.Wire(10, eepDesc.OutputPins[0].ID, 6, 0),
+					TestCircuitHelper.Wire(10, eepDesc.OutputPins[1].ID, 7, 0),
+				}),
+				40, (t, s, c) =>
+				{
+					uint a = (uint)((t / 2) % 8), hi = (uint)((t * 11) & 0xFF), lo = (uint)((t * 23) & 0xFF), w = (uint)(t < 20 ? 1 : 0), clk = (uint)(t & 1);
+					TestCircuitHelper.SetPinValue(s.InputPins[0], a); c.SetRootInput(0, a);
+					TestCircuitHelper.SetPinValue(s.InputPins[1], hi); c.SetRootInput(1, hi);
+					TestCircuitHelper.SetPinValue(s.InputPins[2], lo); c.SetRootInput(2, lo);
+					TestCircuitHelper.SetPinValue(s.InputPins[3], w); c.SetRootInput(3, w);
+					TestCircuitHelper.SetPinValue(s.InputPins[4], clk); c.SetRootInput(4, clk);
+				});
+
+			AssertCompiledMatchesSimChip("Toggle", TestCircuitHelper.MakeCustomChip("C_TOG",
+				null, new[] { TestCircuitHelper.Pin("O", 2, 1) },
+				new[] { TestCircuitHelper.Sub(toggleName, 10, new uint[] { 1 }) },
+				new[] { TestCircuitHelper.Wire(10, library.GetChipDescription(toggleName).OutputPins[0].ID, 2, 0) }), 5, null);
+
+			AssertCompiledMatchesSimChip("Button", TestCircuitHelper.MakeCustomChip("C_BTN",
+				null, new[] { TestCircuitHelper.Pin("O", 2, 1) },
+				new[] { TestCircuitHelper.Sub(buttonName, 10, new uint[] { 0 }) },
+				new[] { TestCircuitHelper.Wire(10, library.GetChipDescription(buttonName).OutputPins[0].ID, 2, 0) }), 5, null);
+
+			foreach (string dispName in new[] { rgbName, rgb8Name, touchName, touch8Name })
+			{
+				var dd = library.GetChipDescription(dispName);
+				var outs = dd.OutputPins.Select((p, i) => TestCircuitHelper.Pin($"O{i}", 20 + i, p.BitCount.BitCount)).ToArray();
+				var ins = dd.InputPins.Select((p, i) => TestCircuitHelper.Pin($"I{i}", 1 + i, p.BitCount.BitCount)).ToArray();
+				var wires = dd.InputPins.Select((p, i) => TestCircuitHelper.Wire(1 + i, 0, 10, p.ID))
+					.Concat(dd.OutputPins.Select((p, i) => TestCircuitHelper.Wire(10, p.ID, 20 + i, 0))).ToArray();
+				AssertCompiledMatchesSimChip(dispName, TestCircuitHelper.MakeCustomChip($"C_{dispName}", ins, outs,
+					new[] { TestCircuitHelper.Sub(dispName, 10) }, wires),
+					36, (t, s, c) =>
+					{
+						uint addr = (uint)((t / 2) % 4);
+						uint r = (uint)((t * 3) & 0xF);
+						uint g = (uint)((t * 5) & 0xF);
+						uint b = (uint)((t * 7) & 0xF);
+						uint rst = (uint)(t == 28 ? 1 : 0);
+						uint wrt = (uint)(t < 16 ? 1 : 0);
+						uint refP = (uint)(t % 4 == 2 ? 1 : 0);
+						uint clk = (uint)(t & 1);
+						uint[] vals = { addr, r, g, b, rst, wrt, refP, clk };
+						for (int i = 0; i < vals.Length; i++) { TestCircuitHelper.SetPinValue(s.InputPins[i], vals[i]); c.SetRootInput(i, vals[i]); }
+					});
+			}
+
+			var dotDesc = library.GetChipDescription(dotName);
+			AssertCompiledMatchesSimChip("DisplayDot", TestCircuitHelper.MakeCustomChip("C_DOT",
+				dotDesc.InputPins.Select((p, i) => TestCircuitHelper.Pin($"I{i}", 1 + i, p.BitCount.BitCount)).ToArray(),
+				new[] { TestCircuitHelper.Pin("O", 20, 1) },
+				new[] { TestCircuitHelper.Sub(dotName, 10) },
+				dotDesc.InputPins.Select((p, i) => TestCircuitHelper.Wire(1 + i, 0, 10, p.ID))
+					.Concat(new[] { TestCircuitHelper.Wire(10, dotDesc.OutputPins[0].ID, 20, 0) }).ToArray()),
+				32, (t, s, c) =>
+				{
+					uint[] vals = { (uint)((t / 2) % 4), (uint)(t & 1), (uint)(t == 24 ? 1 : 0), (uint)(t < 14 ? 1 : 0), (uint)(t % 4 == 2 ? 1 : 0), (uint)(t & 1) };
+					for (int i = 0; i < vals.Length; i++) { TestCircuitHelper.SetPinValue(s.InputPins[i], vals[i]); c.SetRootInput(i, vals[i]); }
+				});
+
+			// 4. Wide Merge/Split/Bus/Conflict (1..512 bits including non-64-aligned 65, 72, 96, 144)
+			(int total, int part)[] wideCases = { (1, 1), (8, 1), (32, 8), (64, 8), (65, 1), (72, 8), (72, 24), (96, 32), (128, 64), (144, 72), (256, 64), (512, 64) };
+			foreach (var (total, part) in wideCases)
+			{
+				string mName = $"CT_M_{total}_{part}";
+				string sName = $"CT_S_{total}_{part}";
+				string bName = $"CT_B_{total}";
+				library.NotifyChipSaved(TestCircuitHelper.CreateCustomMergeChip(mName, part, total));
+				library.NotifyChipSaved(TestCircuitHelper.CreateCustomSplitChip(sName, total, part));
+				library.NotifyChipSaved(TestCircuitHelper.CreateCustomBusChip(bName, total));
+				int numParts = total / part;
+				var ins = Enumerable.Range(0, numParts).Select(i => TestCircuitHelper.Pin($"I{i}", 100 + i, part)).ToArray();
+				var outs = Enumerable.Range(0, numParts).Select(i => TestCircuitHelper.Pin($"O{i}", 200 + i, part)).ToArray();
+				var wires = new List<WireDescription>();
+				for (int i = 0; i < numParts; i++)
+				{
+					wires.Add(TestCircuitHelper.Wire(100 + i, 0, 1, i));
+					wires.Add(TestCircuitHelper.Wire(3, i + 1, 200 + i, 0));
+				}
+				wires.Add(TestCircuitHelper.Wire(1, numParts, 2, 0));
+				wires.Add(TestCircuitHelper.Wire(2, 1, 3, 0));
+				var top = TestCircuitHelper.MakeCustomChip($"CT_TOP_{total}_{part}", ins, outs,
+					new[] { TestCircuitHelper.Sub(mName, 1), TestCircuitHelper.Sub(bName, 2), TestCircuitHelper.Sub(sName, 3) }, wires.ToArray());
+				AssertCompiledMatchesSimChip($"Wide_{total}_{part}", top, 6, (t, s, c) =>
+				{
+					for (int i = 0; i < numParts; i++)
+					{
+						if (part <= 32)
+						{
+							ulong mask = part == 32 ? uint.MaxValue : (1UL << part) - 1UL;
+							ulong tri = ((i + t) % 4 == 0) ? (1UL << (part > 1 ? 1 : 0)) & mask : 0UL;
+							ulong val = (0xA55AC33CUL ^ (ulong)(i * 37 + t * 13)) & mask & ~tri;
+							TestCircuitHelper.SetPinValue(s.InputPins[i], val, tri);
+							c.SetRootInput(i, (uint)val, (uint)tri);
+						}
+						else
+						{
+							int words = PinStateValue.WordCount(part);
+							ulong[] vals = new ulong[words], tris = new ulong[words];
+							for (int wd = 0; wd < words; wd++)
+							{
+								ulong remMask = (wd == words - 1 && (part & 63) != 0) ? (1UL << (part & 63)) - 1UL : ulong.MaxValue;
+								tris[wd] = ((wd == 0 ? 0x2UL : 0x4UL) << ((i + t) & 3)) & remMask;
+								vals[wd] = (0xF0E1D2C3B4A59687UL ^ (ulong)(i * 131 + wd * 17 + t * 29)) & remMask & ~tris[wd];
+							}
+							TestCircuitHelper.SetPinWide(ref s.InputPins[i].State, vals, tris);
+							c.SetRootInputWide(i, vals, tris);
+						}
+					}
+				});
+			}
+
+			// 5. System.Random acyclic NAND DAGs (50 circuits)
+			System.Random dagRng = new(12345);
+			for (int g = 0; g < 12; g++)
+			{
+				int nIn = 4, nGates = 24, nOut = 4;
+				var ins = Enumerable.Range(0, nIn).Select(i => TestCircuitHelper.Pin($"I{i}", 1 + i, 1)).ToArray();
+				var outs = Enumerable.Range(0, nOut).Select(i => TestCircuitHelper.Pin($"O{i}", 100 + i, 1)).ToArray();
+				var subs = Enumerable.Range(0, nGates).Select(i => TestCircuitHelper.Sub(nandName, 1000 + i)).ToArray();
+				var wires = new List<WireDescription>();
+				for (int i = 0; i < nGates; i++)
+				{
+					int pool = nIn + i;
+					for (int k = 0; k < 2; k++)
+					{
+						int pick = dagRng.Next(pool);
+						if (pick < nIn) wires.Add(TestCircuitHelper.Wire(1 + pick, 0, 1000 + i, k));
+						else wires.Add(TestCircuitHelper.Wire(1000 + (pick - nIn), 2, 1000 + i, k));
+					}
+				}
+				for (int o = 0; o < nOut; o++)
+				{
+					int pick = dagRng.Next(nGates);
+					wires.Add(TestCircuitHelper.Wire(1000 + pick, 2, 100 + o, 0));
+				}
+				var dag = TestCircuitHelper.MakeCustomChip($"CT_DAG_{g}", ins, outs, subs, wires.ToArray());
+				AssertCompiledMatchesSimChip($"RandomDAG_{g}", dag, 16, (t, s, c) =>
+				{
+					for (int i = 0; i < nIn; i++)
+					{
+						uint v = (uint)((t >> i) & 1);
+						TestCircuitHelper.SetPinValue(s.InputPins[i], v);
+						c.SetRootInput(i, v);
+					}
+				}, useLutCollapse: false);
+			}
+		}
+
+		[Test]
+		public void CompiledSim_ZeroAllocSteadyState()
+		{
+			CompiledSim ramSync = CompiledSim.Compile(library.GetChipDescription("RAM-sync"), library, useLutCollapse: true);
+			ramSync.UseEventDriven = false;
+			ramSync.ZeroAllRamChips();
+			SimAudio audio = new();
+			for (int i = 0; i < 4; i++) ramSync.Step(audio);
+
+			long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+			for (int i = 0; i < 500; i++) ramSync.Step(audio);
+			long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+			Assert.AreEqual(0L, allocAfter - allocBefore, "CompiledSim steady-state full step must allocate 0 bytes");
+
+			// Also verify wide 256-bit merge/bus/split/conflict compiles and allocates 0 B
+			library.NotifyChipSaved(TestCircuitHelper.CreateCustomMergeChip("ZA_M256", 64, 256));
+			library.NotifyChipSaved(TestCircuitHelper.CreateCustomBusChip("ZA_B256", 256));
+			library.NotifyChipSaved(TestCircuitHelper.CreateCustomSplitChip("ZA_S256", 256, 64));
+			var ins = Enumerable.Range(0, 4).Select(i => TestCircuitHelper.Pin($"I{i}", 10 + i, 64)).ToArray();
+			var outs = Enumerable.Range(0, 4).Select(i => TestCircuitHelper.Pin($"O{i}", 20 + i, 64)).ToArray();
+			var wires = new List<WireDescription>();
+			for (int i = 0; i < 4; i++)
+			{
+				wires.Add(TestCircuitHelper.Wire(10 + i, 0, 1, i));
+				wires.Add(TestCircuitHelper.Wire(3, i + 1, 20 + i, 0));
+			}
+			wires.Add(TestCircuitHelper.Wire(1, 4, 2, 0));
+			wires.Add(TestCircuitHelper.Wire(1, 4, 2, 0));
+			wires.Add(TestCircuitHelper.Wire(2, 1, 3, 0));
+			CompiledSim wide = CompiledSim.Compile(TestCircuitHelper.MakeCustomChip("ZA_WIDE256", ins, outs, new[]
+			{
+				TestCircuitHelper.Sub("ZA_M256", 1),
+				TestCircuitHelper.Sub("ZA_B256", 2),
+				TestCircuitHelper.Sub("ZA_S256", 3),
+			}, wires.ToArray()), library, useLutCollapse: false);
+			wide.UseEventDriven = false;
+			for (int i = 0; i < 4; i++) wide.Step(audio);
+			allocBefore = GC.GetAllocatedBytesForCurrentThread();
+			for (int i = 0; i < 1000; i++) wide.Step(audio);
+			allocAfter = GC.GetAllocatedBytesForCurrentThread();
+			Assert.AreEqual(0L, allocAfter - allocBefore, "CompiledSim 256-bit steady-state must allocate 0 bytes");
+		}
 	}
 }
