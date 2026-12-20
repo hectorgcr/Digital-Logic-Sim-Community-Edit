@@ -6,4 +6,4 @@ Feel free to open a pull request and contribute to it, we would love to add your
 This Community Edit is made so that you can have all the features that you love in one single repository or build.
 
 ## Dedication
-This branch (`perf/optimizations`) is dedicated to my son **William**, who runs Digital Logic Sim on an older dual-core Intel Pentium G3258 (3.20 GHz) with 8 GB of RAM. Because the previous version kept being terminated by the OS for consuming too much memory, this branch focuses on squeezing out the highest simulation and editor performance possible with the smallest memory footprint.
+This branch (`perf/optimizations`) is dedicated to my 11-year-old son **William**, who creates advanced CPUs and GPUs in Digital Logic Sim on an older dual-core Intel Pentium G3258 (3.20 GHz) with 8 GB of RAM. Because the previous version kept being terminated by the OS for consuming too much memory, this branch focuses on squeezing out the highest simulation and editor performance possible with the smallest memory footprint.
