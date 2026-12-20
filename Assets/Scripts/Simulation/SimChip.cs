@@ -655,17 +655,42 @@ namespace DLS.Simulation
 
 		public bool Sim_IsReady() => numInputsReady == numConnectedInputs;
 		
+		const int SubChipLookupDictThreshold = 8;
+		Dictionary<int, SimChip> subChipByID;
+		int subChipVersion;
+
 		public (bool success, SimChip chip) TryGetSubChipFromID(int id)
 		{
-			// Todo: address possible errors if accessing from main thread while being modified on sim thread?
-			foreach (SimChip s in SubChips)
+			SimChip[] snapshot = SubChips;
+			if (snapshot.Length < SubChipLookupDictThreshold)
 			{
-				if (s?.ID == id)
+				for (int i = 0; i < snapshot.Length; i++)
 				{
-					return (true, s);
+					SimChip s = snapshot[i];
+					if (s != null && s.ID == id)
+						return (true, s);
+				}
+				return (false, null);
+			}
+
+			Dictionary<int, SimChip> dict = subChipByID;
+			if (dict == null)
+			{
+				int vBefore = System.Threading.Volatile.Read(ref subChipVersion);
+				dict = new Dictionary<int, SimChip>(snapshot.Length);
+				for (int i = 0; i < snapshot.Length; i++)
+				{
+					SimChip s = snapshot[i];
+					if (s != null) dict[s.ID] = s;
+				}
+				if (System.Threading.Volatile.Read(ref subChipVersion) == vBefore)
+				{
+					subChipByID = dict;
 				}
 			}
 
+			if (dict.TryGetValue(id, out SimChip found))
+				return (true, found);
 			return (false, null);
 		}
 
@@ -677,65 +702,73 @@ namespace DLS.Simulation
 			throw new Exception("Failed to find subchip with id " + id);
 		}
 
-		public (SimPin pin, SimChip chip) GetSimPinFromAddressWithChip(PinAddress address)
+		public bool TryGetSimPinFromAddressWithChip(PinAddress address, out SimPin foundPin, out SimChip foundChip)
 		{
-			foreach (SimChip s in SubChips)
+			(bool foundSub, SimChip sub) = TryGetSubChipFromID(address.PinOwnerID);
+			if (foundSub)
 			{
-				if (s.ID == address.PinOwnerID)
+				for (int i = 0; i < sub.InputPins.Length; i++)
 				{
-					foreach (SimPin pin in s.InputPins)
+					if (sub.InputPins[i].ID == address.PinID)
 					{
-						if (pin.ID == address.PinID) return (pin, s);
+						foundPin = sub.InputPins[i];
+						foundChip = sub;
+						return true;
 					}
-
-					foreach (SimPin pin in s.OutputPins)
+				}
+				for (int i = 0; i < sub.OutputPins.Length; i++)
+				{
+					if (sub.OutputPins[i].ID == address.PinID)
 					{
-						if (pin.ID == address.PinID) return (pin, s);
+						foundPin = sub.OutputPins[i];
+						foundChip = sub;
+						return true;
 					}
 				}
 			}
 
-			foreach (SimPin pin in InputPins)
+			for (int i = 0; i < InputPins.Length; i++)
 			{
-				if (pin.ID == address.PinOwnerID) return (pin, null);
+				if (InputPins[i].ID == address.PinOwnerID)
+				{
+					foundPin = InputPins[i];
+					foundChip = null;
+					return true;
+				}
 			}
 
-			foreach (SimPin pin in OutputPins)
+			for (int i = 0; i < OutputPins.Length; i++)
 			{
-				if (pin.ID == address.PinOwnerID) return (pin, null);
+				if (OutputPins[i].ID == address.PinOwnerID)
+				{
+					foundPin = OutputPins[i];
+					foundChip = null;
+					return true;
+				}
 			}
+
+			foundPin = null;
+			foundChip = null;
+			return false;
+		}
+
+		public bool TryGetSimPinFromAddress(PinAddress address, out SimPin foundPin)
+		{
+			return TryGetSimPinFromAddressWithChip(address, out foundPin, out _);
+		}
+
+		public (SimPin pin, SimChip chip) GetSimPinFromAddressWithChip(PinAddress address)
+		{
+			if (TryGetSimPinFromAddressWithChip(address, out SimPin pin, out SimChip chip))
+				return (pin, chip);
 
 			throw new Exception("Failed to find pin with address: " + address.PinID + ", " + address.PinOwnerID);
 		}
 
 		public SimPin GetSimPinFromAddress(PinAddress address)
 		{
-			// Todo: address possible errors if accessing from main thread while being modified on sim thread?
-			foreach (SimChip s in SubChips)
-			{
-				if (s.ID == address.PinOwnerID)
-				{
-					foreach (SimPin pin in s.InputPins)
-					{
-						if (pin.ID == address.PinID) return pin;
-					}
-
-					foreach (SimPin pin in s.OutputPins)
-					{
-						if (pin.ID == address.PinID) return pin;
-					}
-				}
-			}
-
-			foreach (SimPin pin in InputPins)
-			{
-				if (pin.ID == address.PinOwnerID) return pin;
-			}
-
-			foreach (SimPin pin in OutputPins)
-			{
-				if (pin.ID == address.PinOwnerID) return pin;
-			}
+			if (TryGetSimPinFromAddress(address, out SimPin pin))
+				return pin;
 
 			throw new Exception("Failed to find pin with address: " + address.PinID + ", " + address.PinOwnerID);
 		}
@@ -743,7 +776,10 @@ namespace DLS.Simulation
 
 		public void RemoveSubChip(int id)
 		{
+			System.Threading.Interlocked.Increment(ref subChipVersion);
 			SubChips = SubChips.Where(s => s.ID != id).ToArray();
+			subChipByID = null;
+			System.Threading.Interlocked.Increment(ref subChipVersion);
 		}
 
 
@@ -771,8 +807,11 @@ namespace DLS.Simulation
 
 		public void AddSubChip(SimChip subChip)
 		{
+			System.Threading.Interlocked.Increment(ref subChipVersion);
 			Array.Resize(ref SubChips, SubChips.Length + 1);
 			SubChips[^1] = subChip;
+			subChipByID = null;
+			System.Threading.Interlocked.Increment(ref subChipVersion);
 		}
 
 		public void AddConnection(PinAddress sourcePinAddress, PinAddress targetPinAddress)

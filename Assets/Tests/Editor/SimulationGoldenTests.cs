@@ -1114,8 +1114,10 @@ namespace DLS.Tests.Editor
 
 			SubChipInstance s1 = new(nandDesc, TestCircuitHelper.Sub(nandName, 1));
 			SubChipInstance s2 = new(nandDesc, TestCircuitHelper.Sub(nandName, 2));
+			SubChipInstance s3 = new(nandDesc, TestCircuitHelper.Sub(nandName, 3));
 			devChip.AddNewSubChip(s1, true);
 			devChip.AddNewSubChip(s2, true);
+			devChip.AddNewSubChip(s3, true);
 
 			WireInstance w1 = new(
 				new WireInstance.ConnectionInfo { pin = s1.OutputPins[0] },
@@ -1129,6 +1131,53 @@ namespace DLS.Tests.Editor
 			Assert.AreEqual(0, devChip.Wires.Count);
 			devChip.UndoController.TryRedo();
 			Assert.AreEqual(1, devChip.Wires.Count);
+
+			// Delete unbranched wire (uses null fullWireStateBeforeDelete) & undo
+			WireInstance activeWire = devChip.Wires[0];
+			devChip.UndoController.RecordDeleteWire(activeWire);
+			devChip.DeleteWire(activeWire);
+			Assert.AreEqual(0, devChip.Wires.Count);
+			devChip.UndoController.TryUndo();
+			Assert.AreEqual(1, devChip.Wires.Count);
+
+			// Delete element with NO wires & undo
+			devChip.UndoController.RecordDeleteElements(new List<IMoveable> { s3 });
+			devChip.DeleteSubChip(s3);
+			Assert.AreEqual(2, devChip.Elements.Count);
+			devChip.UndoController.TryUndo();
+			Assert.AreEqual(3, devChip.Elements.Count);
+
+			// Sparse move undo/redo
+			s1.MoveStartPosition = Vector2.zero;
+			s1.Position = new Vector2(2f, 3f);
+			devChip.UndoController.RecordMoveElements(new List<IMoveable> { s1 });
+			devChip.UndoController.TryUndo();
+			Assert.AreEqual(Vector2.zero, s1.Position);
+			devChip.UndoController.TryRedo();
+			Assert.AreEqual(new Vector2(2f, 3f), s1.Position);
+
+			// History cap at MaxUndoHistory (push 200 moves)
+			devChip.UndoController.Clear();
+			for (int i = 0; i < 200; i++)
+			{
+				s1.MoveStartPosition = new Vector2(i, 0);
+				s1.Position = new Vector2(i + 1, 0);
+				devChip.UndoController.RecordMoveElements(new List<IMoveable> { s1 });
+			}
+			Assert.AreEqual(UndoController.MaxUndoHistory, devChip.UndoController.HistoryCount);
+			for (int i = 0; i < UndoController.MaxUndoHistory; i++)
+				devChip.UndoController.TryUndo();
+			Assert.AreEqual(new Vector2(200 - UndoController.MaxUndoHistory, 0), s1.Position);
+			devChip.UndoController.TryUndo(); // 65th is a no-op
+			Assert.AreEqual(new Vector2(200 - UndoController.MaxUndoHistory, 0), s1.Position);
+
+			// Redo truncation on new record
+			devChip.UndoController.TryRedo();
+			s1.MoveStartPosition = s1.Position;
+			s1.Position = new Vector2(999, 0);
+			devChip.UndoController.RecordMoveElements(new List<IMoveable> { s1 });
+			devChip.UndoController.TryRedo(); // nothing left to redo
+			Assert.AreEqual(new Vector2(999, 0), s1.Position);
 		}
 	}
 }

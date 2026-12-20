@@ -9,9 +9,13 @@ namespace DLS.Game
 {
 	public class UndoController
 	{
+		public const int MaxUndoHistory = 64;
+
 		readonly List<UndoAction> undoHistory = new();
 		int undoIndex = -1;
 		readonly DevChipInstance devChip;
+
+		public int HistoryCount => undoHistory.Count;
 
 		public UndoController(DevChipInstance devChip)
 		{
@@ -55,7 +59,26 @@ namespace DLS.Game
 			WireDescription wireDesc = DescriptionCreator.CreateWireDescription(wire);
 
 			FullWireState stateBeforeDelete = null;
-			if (delete) stateBeforeDelete = CreateFullWireState(devChip, new HashSet<WireInstance>(new[] { wire }));
+			if (delete)
+			{
+				bool needsFullBackup = wire.IsBusWire;
+				if (!needsFullBackup)
+				{
+					for (int i = 0; i < devChip.Wires.Count; i++)
+					{
+						if (ReferenceEquals(devChip.Wires[i].ConnectedWire, wire))
+						{
+							needsFullBackup = true;
+							break;
+						}
+					}
+				}
+
+				if (needsFullBackup)
+				{
+					stateBeforeDelete = CreateFullWireState(devChip, new HashSet<WireInstance>(new[] { wire }));
+				}
+			}
 
 			WireExistenceAction action = new()
 			{
@@ -88,21 +111,26 @@ namespace DLS.Game
 				moveUndoAction.newPositions[i] = element.Position;
 			}
 
-			// Wire move offsets
+			// Sparse wire move offsets (only wires that actually moved)
 			int wireCount = devChip.Wires.Count;
-			moveUndoAction.wireMoveOffsets = new Vector2[wireCount];
+			List<(int wireIndex, Vector2 offset)> movedWires = null;
 			for (int i = 0; i < wireCount; i++)
 			{
-				moveUndoAction.wireMoveOffsets[i] = devChip.Wires[i].MoveOffset;
+				Vector2 offset = devChip.Wires[i].MoveOffset;
+				if (offset != Vector2.zero)
+				{
+					movedWires ??= new List<(int, Vector2)>();
+					movedWires.Add((i, offset));
+				}
 			}
+			moveUndoAction.wireMoveOffsets = movedWires == null ? Array.Empty<(int, Vector2)>() : movedWires.ToArray();
 
 			RecordUndoAction(moveUndoAction);
 		}
 
 		public void RecordDeleteElements(List<IMoveable> deletedElements)
 		{
-			bool hasConnectedWires = true; // Todo: test if true so don't backup wire state unnecessarily
-			RecordAddOrDeleteElements(deletedElements, true, hasConnectedWires);
+			RecordAddOrDeleteElements(deletedElements, true, true);
 		}
 
 		public void RecordAddElements(List<IMoveable> addedElements, bool hasWires)
@@ -115,10 +143,8 @@ namespace DLS.Game
 			List<SubChipInstance> subchips = elements.OfType<SubChipInstance>().ToList();
 			DevPinInstance[] devPins = elements.OfType<DevPinInstance>().ToArray();
 
-			// When deleting elements, store full state of ALL wires, not just those affected by the deletion.
-			// This is because other wires may be connected to the deleted wires (in which case their points are modified),
-			// and we want their original state to be restored as well. It's a bit of a pain to specially handle those, so just do a full state backup.
-			// Note: also store wire state when duplicating elements, as any connected wires are duplicated and placed along with them.
+			// When deleting/duplicating elements with attached wires, store full state of ALL wires
+			// so wires branching off deleted wires restore cleanly. Skip the backup when no wires attach.
 			FullWireState wireState = null;
 			if (hasWires)
 			{
@@ -128,7 +154,10 @@ namespace DLS.Game
 					devChip.GetWiresAttachedToElement(element.ID, wiresThatWillBeDeletedAutomatically);
 				}
 
-				wireState = CreateFullWireState(devChip, wiresThatWillBeDeletedAutomatically);
+				if (wiresThatWillBeDeletedAutomatically.Count > 0)
+				{
+					wireState = CreateFullWireState(devChip, wiresThatWillBeDeletedAutomatically);
+				}
 			}
 
 			ElementExistenceAction deleteAction = new()
@@ -154,26 +183,28 @@ namespace DLS.Game
 			{
 				wireDescriptions[i] = DescriptionCreator.CreateWireDescription(devChip.Wires[i]);
 				willDeleteWireFlags[i] = wiresThatWillBeDeleted.Contains(devChip.Wires[i]);
-				//Debug.Log($"Full wire state: {i}  Will delete: {willDeleteWireFlags[i]}");
 			}
 
-			FullWireState wireStateBeforeDelete = new()
+			return new FullWireState
 			{
 				wireDescriptions = wireDescriptions,
 				createFlags = willDeleteWireFlags,
 			};
-
-			return wireStateBeforeDelete;
 		}
 
 		void RecordUndoAction(UndoAction action)
 		{
-			if (undoIndex != undoHistory.Count)
+			if (undoIndex < undoHistory.Count - 1)
 			{
 				undoHistory.RemoveRange(undoIndex + 1, undoHistory.Count - (undoIndex + 1));
 			}
 
 			undoHistory.Add(action);
+			if (undoHistory.Count > MaxUndoHistory)
+			{
+				int overflow = undoHistory.Count - MaxUndoHistory;
+				undoHistory.RemoveRange(0, overflow);
+			}
 			undoIndex = undoHistory.Count - 1;
 		}
 
@@ -208,7 +239,7 @@ namespace DLS.Game
 			public int[] subChipIDs;
 			public Vector2[] originalPositions;
 			public Vector2[] newPositions;
-			public Vector2[] wireMoveOffsets;
+			public (int wireIndex, Vector2 offset)[] wireMoveOffsets;
 
 
 			public void Trigger(bool undo, DevChipInstance devChip)
@@ -221,10 +252,15 @@ namespace DLS.Game
 					Project.ActiveProject.controller.Select(element, true);
 				}
 
-				for (int i = 0; i < devChip.Wires.Count; i++)
+				float sign = undo ? -1f : 1f;
+				for (int i = 0; i < wireMoveOffsets.Length; i++)
 				{
-					devChip.Wires[i].MoveOffset = wireMoveOffsets[i] * (undo ? -1 : 1);
-					devChip.Wires[i].ApplyMoveOffset();
+					var (wireIndex, offset) = wireMoveOffsets[i];
+					if (wireIndex >= 0 && wireIndex < devChip.Wires.Count)
+					{
+						devChip.Wires[wireIndex].MoveOffset = offset * sign;
+						devChip.Wires[wireIndex].ApplyMoveOffset();
+					}
 				}
 			}
 		}

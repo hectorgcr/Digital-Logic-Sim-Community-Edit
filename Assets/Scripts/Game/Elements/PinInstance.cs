@@ -25,6 +25,26 @@ namespace DLS.Game
 		public string Name;
 		public int face;
         public int ID;
+
+		internal SimPin cachedSimPin;
+		internal SimChip cachedSimPinScope;
+
+		internal bool TryGetCachedSimPin(SimChip scope, out SimPin simPin)
+		{
+			if (ReferenceEquals(cachedSimPinScope, scope))
+			{
+				simPin = cachedSimPin;
+				return simPin != null;
+			}
+			if (scope != null && scope.TryGetSimPinFromAddress(Address, out simPin))
+			{
+				cachedSimPin = simPin;
+				System.Threading.Volatile.Write(ref cachedSimPinScope, scope);
+				return true;
+			}
+			simPin = null;
+			return false;
+		}
 		
 
         public PinInstance(PinDescription desc, PinAddress address, IMoveable parent, bool isSourcePin)
