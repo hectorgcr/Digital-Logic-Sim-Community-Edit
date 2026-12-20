@@ -127,9 +127,10 @@ namespace DLS.Simulation
 			chip.Sim_PropagateInputs();
 
 			// NOTE: subchips are assumed to have been sorted in reverse order of desired visitation
-			for (int i = chip.SubChips.Length - 1; i >= 0; i--)
+			SimChip[] subChips = chip.SubChips;
+			for (int i = subChips.Length - 1; i >= 0; i--)
 			{
-				SimChip nextSubChip = chip.SubChips[i];
+				SimChip nextSubChip = subChips[i];
 
 				// Every n frames (for performance reasons) the simulation permits some random modifications to the chip traversal order.
 				// Here two chips may be swapped if they are not 'ready' (i.e. all inputs have not yet been received for this
@@ -137,11 +138,11 @@ namespace DLS.Simulation
 				// the outcomes of race-conditions (such as an SR latch having both inputs enabled, and then released).
 				if (!SimChip.isCreatingACache && canDynamicReorderThisFrame && i > 0 && !nextSubChip.Sim_IsReady() && RandomBool())
 				{
-					SimChip potentialSwapChip = chip.SubChips[i - 1];
+					SimChip potentialSwapChip = subChips[i - 1];
 					if (!ChipTypeHelper.IsBusOriginType(potentialSwapChip.ChipType))
 					{
 						nextSubChip = potentialSwapChip;
-						(chip.SubChips[i], chip.SubChips[i - 1]) = (chip.SubChips[i - 1], chip.SubChips[i]);
+						(subChips[i], subChips[i - 1]) = (subChips[i - 1], subChips[i]);
 					}
 				}
 
@@ -149,8 +150,9 @@ namespace DLS.Simulation
 				{
 					ProcessBuiltinChip(nextSubChip); // We've reached a built-in chip, so process it directly
 				}
-				else if (!(useCaching && nextSubChip.TryProcessingFromCache()))
+				else if (!(useCaching && !nextSubChip.isOnViewPath && nextSubChip.TryProcessingFromCache()))
 				{
+					if (!nextSubChip.SubChipsBuilt) nextSubChip.EnsureSubChipsBuilt(activeLibrary);
 					StepChip(nextSubChip); // Recursively process custom chip
 				}
 
@@ -187,7 +189,14 @@ namespace DLS.Simulation
 				numRemaining--;
 
 				// Process chosen subchip
-				if (nextSubChip.ChipType == ChipType.Custom) StepChipReorder(nextSubChip); // Recursively process custom chip
+				if (nextSubChip.ChipType == ChipType.Custom)
+				{
+					if (!(useCaching && !nextSubChip.isOnViewPath && !nextSubChip.SubChipsBuilt && nextSubChip.TryProcessingFromCache()))
+					{
+						if (!nextSubChip.SubChipsBuilt) nextSubChip.EnsureSubChipsBuilt(activeLibrary);
+						StepChipReorder(nextSubChip);
+					}
+				}
 				else ProcessBuiltinChip(nextSubChip); // We've reached a built-in chip, so process it directly
 
 				// Step 3) Forward the outputs of the processed subchip to connected pins
@@ -276,7 +285,14 @@ namespace DLS.Simulation
 				SimChip nextSubChip = subChips[nextIdx];
 				ordered[--writePos] = nextSubChip;
 
-				if (nextSubChip.ChipType == ChipType.Custom) StepChipReorder(nextSubChip);
+				if (nextSubChip.ChipType == ChipType.Custom)
+				{
+					if (!(useCaching && !nextSubChip.isOnViewPath && !nextSubChip.SubChipsBuilt && nextSubChip.TryProcessingFromCache()))
+					{
+						if (!nextSubChip.SubChipsBuilt) nextSubChip.EnsureSubChipsBuilt(activeLibrary);
+						StepChipReorder(nextSubChip);
+					}
+				}
 				else ProcessBuiltinChip(nextSubChip);
 
 				nextSubChip.Sim_PropagateOutputs();
@@ -805,6 +821,15 @@ namespace DLS.Simulation
 			}
 		}
 
+		internal static ChipLibrary activeLibrary;
+
+		public static void OrderSingleChip(SimChip chip)
+		{
+			if (chip == null || !chip.SubChipsBuilt) return;
+			StepChipReorder(chip);
+			chip.ResetReceivedFlagsOnAllPins();
+		}
+
 		public static SimChip BuildSimChip(ChipDescription chipDesc, ChipLibrary library)
 		{
 			return BuildSimChip(chipDesc, library, -1, null);
@@ -812,8 +837,8 @@ namespace DLS.Simulation
 
 		public static SimChip BuildSimChip(ChipDescription chipDesc, ChipLibrary library, int subChipID, uint[] internalState)
 		{
-			SimChip simChip = BuildSimChipRecursive(chipDesc, library, subChipID, internalState);
-			return simChip;
+			activeLibrary = library;
+			return BuildSimChipRecursive(chipDesc, library, subChipID, internalState, isRoot: true);
 		}
 
 		sealed class BuildWiringScratch
@@ -834,9 +859,34 @@ namespace DLS.Simulation
 
 		[ThreadStatic] static BuildWiringScratch buildScratch;
 
-		// Recursively build full representation of chip from its description for simulation.
-		static SimChip BuildSimChipRecursive(ChipDescription chipDesc, ChipLibrary library, int subChipID, uint[] internalState)
+		internal static SimChip[] BuildSubChipsForExistingChip(SimChip existingChip, ChipDescription chipDesc, ChipLibrary library)
 		{
+			SimChip[] subchips = chipDesc.SubChips.Length == 0 ? Array.Empty<SimChip>() : new SimChip[chipDesc.SubChips.Length];
+			for (int i = 0; i < chipDesc.SubChips.Length; i++)
+			{
+				SubChipDescription subchipDesc = chipDesc.SubChips[i];
+				ChipDescription subchipFullDesc = library.GetChipDescription(subchipDesc.Name);
+				subchips[i] = BuildSimChipRecursive(subchipFullDesc, library, subchipDesc.ID, subchipDesc.InternalData, isRoot: false);
+			}
+			WireChipInternal(existingChip, subchips, chipDesc.Wires);
+			return subchips;
+		}
+
+		// Recursively build full representation of chip from its description for simulation.
+		static SimChip BuildSimChipRecursive(ChipDescription chipDesc, ChipLibrary library, int subChipID, uint[] internalState, bool isRoot)
+		{
+			bool canCollapse = useCaching
+				&& !isRoot
+				&& chipDesc.ChipType == ChipType.Custom
+				&& (chipDesc.Displays == null || chipDesc.Displays.Length == 0);
+
+			if (canCollapse && SimChip.TryGetCachedLut(chipDesc.Name, out SimChip.FlatLUT existingLut))
+			{
+				SimChip collapsed = new(chipDesc, subChipID, internalState, Array.Empty<SimChip>());
+				collapsed.MarkCollapsedWithLut(existingLut);
+				return collapsed;
+			}
+
 			// Recursively create subchips
 			SimChip[] subchips = chipDesc.SubChips.Length == 0 ? Array.Empty<SimChip>() : new SimChip[chipDesc.SubChips.Length];
 
@@ -844,62 +894,77 @@ namespace DLS.Simulation
 			{
 				SubChipDescription subchipDesc = chipDesc.SubChips[i];
 				ChipDescription subchipFullDesc = library.GetChipDescription(subchipDesc.Name);
-				SimChip subChip = BuildSimChipRecursive(subchipFullDesc, library, subchipDesc.ID, subchipDesc.InternalData);
-				subchips[i] = subChip;
+				subchips[i] = BuildSimChipRecursive(subchipFullDesc, library, subchipDesc.ID, subchipDesc.InternalData, isRoot: false);
 			}
 
 			SimChip simChip = new(chipDesc, subChipID, internalState, subchips);
+			WireChipInternal(simChip, subchips, chipDesc.Wires);
 
-			// Two-pass O(W) wiring to avoid O(N) lookups and O(fanout^2) Array.Resize churn.
-			int wireCount = chipDesc.Wires.Length;
-			if (wireCount > 0)
+			// Eagerly build the LUT on the first cacheable non-root copy and immediately drop its subtree.
+			if (canCollapse && simChip.CanCache())
 			{
-				BuildWiringScratch scratch = buildScratch ??= new BuildWiringScratch();
-				scratch.Clear();
-
-				bool useDict = subchips.Length >= 8;
-				if (useDict)
+				int savedFrame = simulationFrame;
+				OrderSingleChip(simChip);
+				simChip.EnsureLutLoaded();
+				simulationFrame = savedFrame;
+				if (simChip.IsLutCached)
 				{
-					for (int i = 0; i < subchips.Length; i++)
-					{
-						scratch.SubById[subchips[i].ID] = subchips[i];
-					}
-				}
-
-				for (int i = 0; i < wireCount; i++)
-				{
-					WireDescription w = chipDesc.Wires[i];
-					if (!ResolvePinLocal(simChip, subchips, useDict ? scratch.SubById : null, w.SourcePinAddress, out SimPin src, out _))
-						continue;
-					if (!ResolvePinLocal(simChip, subchips, useDict ? scratch.SubById : null, w.TargetPinAddress, out SimPin dst, out SimChip dstChip))
-						continue;
-
-					scratch.Edges.Add((src, dst, dstChip));
-					scratch.Fanout.TryGetValue(src, out int c);
-					scratch.Fanout[src] = c + 1;
-				}
-
-				foreach (var kvp in scratch.Fanout)
-				{
-					kvp.Key.ConnectedTargetPins = new SimPin[kvp.Value];
-				}
-
-				for (int i = 0; i < scratch.Edges.Count; i++)
-				{
-					var (src, dst, dstChip) = scratch.Edges[i];
-					scratch.WriteCursor.TryGetValue(src, out int cursor);
-					src.ConnectedTargetPins[cursor] = dst;
-					scratch.WriteCursor[src] = cursor + 1;
-
-					dst.numInputConnections++;
-					if (dst.numInputConnections == 1 && dstChip != null)
-					{
-						dstChip.numConnectedInputs++;
-					}
+					simChip.MarkCollapsedWithLut(simChip.CurrentLut);
 				}
 			}
 
 			return simChip;
+		}
+
+		static void WireChipInternal(SimChip simChip, SimChip[] subchips, WireDescription[] wires)
+		{
+			// Two-pass O(W) wiring to avoid O(N) lookups and O(fanout^2) Array.Resize churn.
+			int wireCount = wires.Length;
+			if (wireCount == 0) return;
+
+			BuildWiringScratch scratch = buildScratch ??= new BuildWiringScratch();
+			scratch.Clear();
+
+			bool useDict = subchips.Length >= 8;
+			if (useDict)
+			{
+				for (int i = 0; i < subchips.Length; i++)
+				{
+					scratch.SubById[subchips[i].ID] = subchips[i];
+				}
+			}
+
+			for (int i = 0; i < wireCount; i++)
+			{
+				WireDescription w = wires[i];
+				if (!ResolvePinLocal(simChip, subchips, useDict ? scratch.SubById : null, w.SourcePinAddress, out SimPin src, out _))
+					continue;
+				if (!ResolvePinLocal(simChip, subchips, useDict ? scratch.SubById : null, w.TargetPinAddress, out SimPin dst, out SimChip dstChip))
+					continue;
+
+				scratch.Edges.Add((src, dst, dstChip));
+				scratch.Fanout.TryGetValue(src, out int c);
+				scratch.Fanout[src] = c + 1;
+			}
+
+			foreach (var kvp in scratch.Fanout)
+			{
+				kvp.Key.ConnectedTargetPins = new SimPin[kvp.Value];
+			}
+
+			for (int i = 0; i < scratch.Edges.Count; i++)
+			{
+				var (src, dst, dstChip) = scratch.Edges[i];
+				scratch.WriteCursor.TryGetValue(src, out int cursor);
+				src.ConnectedTargetPins[cursor] = dst;
+				scratch.WriteCursor[src] = cursor + 1;
+
+				dst.numInputConnections++;
+				if (dst.numInputConnections == 1 && dstChip != null)
+				{
+					dstChip.numConnectedInputs++;
+				}
+			}
 		}
 
 		static bool ResolvePinLocal(SimChip parent, SimChip[] subchips, Dictionary<int, SimChip> subById, PinAddress address, out SimPin foundPin, out SimChip foundChip)

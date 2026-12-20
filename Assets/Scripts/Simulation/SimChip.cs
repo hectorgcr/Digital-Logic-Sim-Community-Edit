@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using DLS.Description;
+using DLS.Game;
 
 namespace DLS.Simulation
 {
@@ -63,6 +64,9 @@ namespace DLS.Simulation
 		public int numInputsReady;
 		public SimPin[] OutputPins = Array.Empty<SimPin>();
 		public SimChip[] SubChips = Array.Empty<SimChip>();
+		public bool SubChipsBuilt { get; private set; } = true;
+		public bool isOnViewPath;
+		static readonly object lazyExpandLock = new();
 
 		// Thread-safe bounded LRU cache for combinational custom chips.
 		static readonly object cacheLock = new();
@@ -241,11 +245,53 @@ namespace DLS.Simulation
 			}
 		}
 
+		internal void MarkCollapsedWithLut(FlatLUT existingLut)
+		{
+			SubChips = Array.Empty<SimChip>();
+			subChipByID = null;
+			SubChipsBuilt = false;
+			lut = existingLut;
+			lutState = LutCacheState.Cached;
+			for (int i = 0; i < InputPins.Length; i++)
+			{
+				InputPins[i].ConnectedTargetPins = Array.Empty<SimPin>();
+			}
+		}
+
+		public void EnsureSubChipsBuilt(ChipLibrary library)
+		{
+			if (SubChipsBuilt || IsBuiltin || library == null) return;
+			lock (lazyExpandLock)
+			{
+				if (SubChipsBuilt || IsBuiltin) return;
+				if (!library.TryGetChipDescription(Name, out ChipDescription desc)) return;
+
+				System.Threading.Interlocked.Increment(ref subChipVersion);
+				for (int i = 0; i < InputPins.Length; i++)
+				{
+					InputPins[i].ConnectedTargetPins = Array.Empty<SimPin>();
+				}
+				for (int i = 0; i < OutputPins.Length; i++)
+				{
+					OutputPins[i].numInputConnections = 0;
+				}
+
+				SimChip[] rebuilt = Simulator.BuildSubChipsForExistingChip(this, desc, library);
+				SubChips = rebuilt;
+				subChipByID = null;
+				Simulator.OrderSingleChip(this);
+				SubChipsBuilt = true;
+				System.Threading.Interlocked.Increment(ref subChipVersion);
+			}
+		}
+
 		public bool CanCache()
 		{
 			// We don't cache builtin chips.
 			if (ChipType != ChipType.Custom)
 				return false;
+			if (!SubChipsBuilt)
+				return lutState == LutCacheState.Cached;
 			int inputBits = CalculateNumberOfInputBits();
 			// Hard upper bound prevents catastrophic allocations or int shift wrap (>= 32 bits).
 			if (inputBits > MAX_NUM_INPUT_BITS_WHEN_USER_CACHING)
@@ -468,7 +514,10 @@ namespace DLS.Simulation
 			disabledCacheFrame = Simulator.simulationFrame;
 		}
 
-		void EnsureLutLoaded()
+		internal bool IsLutCached => lutState == LutCacheState.Cached;
+		internal FlatLUT CurrentLut => lut;
+
+		internal void EnsureLutLoaded()
 		{
 			if (lutState != LutCacheState.Unchecked) return;
 			if (disabledCacheFrame == Simulator.simulationFrame) return;
@@ -629,7 +678,11 @@ namespace DLS.Simulation
 			{
 				uint raw = InputPins[i].State.GetShort();
 				// Tri-stated inputs are not stored in the LUT.
-				if ((raw >> 16) != 0) return false;
+				if ((raw >> 16) != 0)
+				{
+					if (!SubChipsBuilt) EnsureSubChipsBuilt(Simulator.activeLibrary);
+					return false;
+				}
 				int pinSize = InputPins[i].State.size;
 				input = (input << pinSize) | (int)(raw & BitArrayHelper.PreComputedSHORTMasks[pinSize]);
 			}

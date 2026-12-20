@@ -330,10 +330,18 @@ namespace DLS.Tests.Editor
 				Assert.IsTrue(library.HasChip(name), $"Missing chip {name} in MainTest");
 			}
 
-			var ramSync = Simulator.BuildSimChip(library.GetChipDescription("RAM-sync"), library);
-			var counts = TestCircuitHelper.CountSimChips(ramSync);
-			TestContext.WriteLine($"RAM-sync: total={counts.totalChips}, builtins={counts.builtinChips}");
-			Assert.AreEqual(26215, counts.totalChips);
+			Simulator.useCaching = false;
+			var ramSyncUncached = Simulator.BuildSimChip(library.GetChipDescription("RAM-sync"), library);
+			var uncachedCounts = TestCircuitHelper.CountSimChips(ramSyncUncached);
+			TestContext.WriteLine($"RAM-sync (uncached): total={uncachedCounts.totalChips}, builtins={uncachedCounts.builtinChips}");
+			Assert.AreEqual(26215, uncachedCounts.totalChips);
+
+			Simulator.useCaching = true;
+			SimChip.ClearCombinationalCaches();
+			var ramSyncCached = Simulator.BuildSimChip(library.GetChipDescription("RAM-sync"), library);
+			var cachedCounts = TestCircuitHelper.CountSimChips(ramSyncCached);
+			TestContext.WriteLine($"RAM-sync (collapsed LUTs): total={cachedCounts.totalChips}, builtins={cachedCounts.builtinChips}");
+			Assert.IsTrue(cachedCounts.totalChips < uncachedCounts.totalChips, "Collapsed RAM-sync should have fewer SimChips than uncached");
 		}
 
 		[Test]
@@ -1321,6 +1329,62 @@ namespace DLS.Tests.Editor
 			DLS.Graphics.WireLayoutHelper.CreateMultiBitWireLayout(wire.BitWires, wire, 0.03f);
 			Assert.IsFalse(wire.NeedsMultiBitLayoutRebuild(0.03f));
 			Assert.IsTrue(wire.NeedsMultiBitLayoutRebuild(0.05f));
+		}
+
+		[Test]
+		public void LazyLutSubtrees_CollapseAndExpand()
+		{
+			SimChip.ClearCombinationalCaches();
+			Simulator.useCaching = true;
+			var adder4Desc = library.GetChipDescription("ADDER-4");
+			var subs = Enumerable.Range(0, 500).Select(i => TestCircuitHelper.Sub("ADDER-4", i + 1)).ToArray();
+			var wires = new List<WireDescription>
+			{
+				TestCircuitHelper.Wire(1000, 0, 1, adder4Desc.InputPins[0].ID),
+				TestCircuitHelper.Wire(1001, 0, 1, adder4Desc.InputPins[1].ID),
+				TestCircuitHelper.Wire(1002, 0, 1, adder4Desc.InputPins[2].ID),
+				TestCircuitHelper.Wire(1, adder4Desc.OutputPins[1].ID, 2000, 0),
+				TestCircuitHelper.Wire(1, adder4Desc.OutputPins[0].ID, 2001, 0),
+				TestCircuitHelper.Wire(1000, 0, 2, adder4Desc.InputPins[0].ID),
+				TestCircuitHelper.Wire(1001, 0, 2, adder4Desc.InputPins[1].ID),
+				TestCircuitHelper.Wire(1002, 0, 2, adder4Desc.InputPins[2].ID),
+			};
+			var top = TestCircuitHelper.MakeCustomChip("TOP_500_ADDER4",
+				new[] { TestCircuitHelper.Pin("A", 1000, 4), TestCircuitHelper.Pin("B", 1001, 4), TestCircuitHelper.Pin("C", 1002, 1) },
+				new[] { TestCircuitHelper.Pin("O", 2000, 4), TestCircuitHelper.Pin("CO", 2001, 1) },
+				subs,
+				wires.ToArray());
+
+			long memBefore = GC.GetTotalMemory(true);
+			SimChip sim = Simulator.BuildSimChip(top, library);
+			long memAfter = GC.GetTotalMemory(true);
+			var counts = TestCircuitHelper.CountSimChips(sim);
+			TestContext.WriteLine($"500x ADDER-4 collapsed: totalSimChips={counts.totalChips}, memDelta={(memAfter - memBefore) / 1024.0:F1} KiB");
+			Assert.AreEqual(501, counts.totalChips, "All 500 ADDER-4 instances must stay collapsed");
+			SimChip inst1 = sim.GetSubChipFromID(1);
+			SimChip inst2 = sim.GetSubChipFromID(2);
+			Assert.IsFalse(inst1.SubChipsBuilt);
+			Assert.IsFalse(inst2.SubChipsBuilt);
+
+			// Normal input evaluates via LUT without expanding
+			TestCircuitHelper.SetPinValue(sim.InputPins[0], 5);
+			TestCircuitHelper.SetPinValue(sim.InputPins[1], 7);
+			TestCircuitHelper.SetPinValue(sim.InputPins[2], 1);
+			TestCircuitHelper.StepMany(sim, 3);
+			Assert.AreEqual("D:0|0:0", TestCircuitHelper.SnapshotOutputs(sim));
+			Assert.IsFalse(inst1.SubChipsBuilt);
+			Assert.IsFalse(inst2.SubChipsBuilt);
+
+			// Explicit EnsureSubChipsBuilt (View mode) expands instance #2 only
+			inst2.EnsureSubChipsBuilt(library);
+			Assert.IsTrue(inst2.SubChipsBuilt);
+			Assert.Greater(inst2.SubChips.Length, 0);
+			Assert.IsFalse(inst1.SubChipsBuilt, "Sibling instance #1 must remain collapsed");
+
+			// Tristated input forces lazy expansion on instance #1
+			TestCircuitHelper.SetPinValue(sim.InputPins[0], 0, 1);
+			TestCircuitHelper.StepMany(sim, 4);
+			Assert.IsTrue(inst1.SubChipsBuilt, "Z input must lazily expand instance #1");
 		}
 	}
 }

@@ -129,10 +129,11 @@ namespace DLS.Game
 		{
 			if (chipLibrary.TryGetChipDescription(subchip.Description.Name, out ChipDescription description))
 			{
-				Simulator.useCaching = false; // Disable caching while viewing so subchips actually show what they are doing
 				SimChip.AbortCache(); // Cancel any cache creation that might be going on
 
 				SimChip simChipToView = ViewedChip.SimChip.GetSubChipFromID(subchip.ID);
+				simChipToView.EnsureSubChipsBuilt(chipLibrary);
+				simChipToView.isOnViewPath = true;
 
 				DevChipInstance viewChip = DevChipInstance.LoadFromDescriptionTest(description, chipLibrary).devChip;
 				viewChip.SetSimChip(simChipToView);
@@ -147,11 +148,10 @@ namespace DLS.Game
 		{
 			if (chipViewStack.Count > 1)
 			{
-				chipViewStack.Pop();
+				DevChipInstance popped = chipViewStack.Pop();
+				if (popped.SimChip != null) popped.SimChip.isOnViewPath = false;
 				controller.CancelEverything();
 				UpdateViewedChipsString();
-
-				if (chipViewStack.Count == 1) Simulator.useCaching = true; // Left View mode, so turn caching back on
 			}
 		}
 
