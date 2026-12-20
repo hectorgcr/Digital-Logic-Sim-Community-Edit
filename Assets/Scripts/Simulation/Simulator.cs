@@ -34,6 +34,8 @@ namespace DLS.Simulation
 		public static bool canDynamicReorderThisFrame;
 
 		static SimChip prevRootSimChip;
+		static int cachedRtcFrame = -1;
+		static uint cachedRtcUnixTime;
 		static double elapsedSecondsOld;
 		static double deltaTime;
 		static SimAudio audioState;

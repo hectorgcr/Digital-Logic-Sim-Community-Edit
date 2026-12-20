@@ -79,6 +79,7 @@ namespace DLS.Game
 
 		public static void CreateOrLoadProject(string projectName, string startupChipName = "")
 		{
+			if (ActiveProject != null) ActiveProject.NotifyExit();
 			if (Loader.ProjectExists(projectName)) { ActiveProject = LoadProject(projectName); Saver.SaveProjectDescription(ActiveProject.description); }
 			else ActiveProject = CreateProject(projectName);
 

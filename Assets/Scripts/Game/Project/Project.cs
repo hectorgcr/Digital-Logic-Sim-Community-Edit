@@ -65,7 +65,7 @@ namespace DLS.Game
 		static readonly bool debug_runSimMainThread = false;
 		public const float SimulationPerformanceTimeWindowSec = 1.5f;
 
-		bool simThreadActive;
+		volatile bool simThreadActive;
 		public bool advanceSingleSimStep;
 		public int simPausedSingleStepCounter;
 		int mainThreadFrameCount;
@@ -118,7 +118,7 @@ namespace DLS.Game
 			simThreadActive = true;
 			Thread simThread = new(SimThread)
 			{
-				Priority = System.Threading.ThreadPriority.Highest,
+				Priority = System.Threading.ThreadPriority.Normal,
 				Name = "DLS_SimThread",
 				IsBackground = true
 			};
@@ -594,10 +594,18 @@ namespace DLS.Game
 		void SimThread()
 		{
 			const int performanceTimeWindowMs = (int)(SimulationPerformanceTimeWindowSec * 1000);
-			Queue<long> tickCounterOverTimeWindow = new();
-			int simLastMainThreadSyncFrame = -1;
+			const int bucketMs = 10;
+			const int bucketCount = performanceTimeWindowMs / bucketMs; // 150 buckets = 1.2 KiB fixed
+			long[] tickBuckets = new long[bucketCount];
+			long lastBucketIndex = -1;
+			long rollingTickSum = 0;
 
-			Stopwatch stopwatch = new();
+			int simLastMainThreadSyncFrame = -1;
+			int prevTargetTps = -1;
+			bool wasPaused = false;
+			double maxCatchupTicks = 0.05 * Stopwatch.Frequency;
+			double nextTickTs = Stopwatch.GetTimestamp();
+
 			Stopwatch stopwatchTotal = Stopwatch.StartNew();
 
 			while (simThreadActive)
@@ -608,7 +616,7 @@ namespace DLS.Game
 				{
 					simLastMainThreadSyncFrame = mainThreadFrameCount;
 					// Update graphical state from sim
-					// Note: update graphical state even when paused so that subchips are automatically if viewed
+					// Note: update graphical state even when paused so that subchips update if viewed
 					ViewedChip.UpdateStateFromSim(ViewedSimChip, !CanEditViewedChip);
 
 					// Log sim time
@@ -624,21 +632,55 @@ namespace DLS.Game
 				// Also handle advancing a single step
 				if (simPaused && !advanceSingleSimStep)
 				{
+					wasPaused = true;
 					Simulator.UpdateInPausedState();
 					stopwatchTotal.Stop();
 					Thread.Sleep(10);
 					continue;
 				}
 
-				if (advanceSingleSimStep)
+				bool wasSingleStep = advanceSingleSimStep;
+				if (wasSingleStep)
 				{
 					simPausedSingleStepCounter++;
 					advanceSingleSimStep = false;
 				}
 				else simPausedSingleStepCounter = 0;
 
-				double targetTickDurationMs = 1000.0 / targetTicksPerSecond;
-				stopwatch.Restart();
+				int tpsTarget = targetTicksPerSecond;
+				double ticksPerStep = (double)Stopwatch.Frequency / tpsTarget;
+				long nowTs = Stopwatch.GetTimestamp();
+
+				if (wasPaused || wasSingleStep || tpsTarget != prevTargetTps || nowTs - nextTickTs > maxCatchupTicks)
+				{
+					nextTickTs = nowTs;
+					wasPaused = false;
+					prevTargetTps = tpsTarget;
+				}
+
+				// Wait until the next step deadline (before stepping so edits/pause/exit react within <= 10 ms).
+				if (!wasSingleStep && nowTs < nextTickTs)
+				{
+					double remainingMs = (nextTickTs - nowTs) * (1000.0 / Stopwatch.Frequency);
+					if (remainingMs > 1.5)
+					{
+						Thread.Sleep((int)Math.Min(remainingMs - 0.5, 10.0));
+					}
+					else if (remainingMs > 0.2)
+					{
+						Thread.Sleep(1);
+					}
+					else if (remainingMs > 0.02)
+					{
+						Thread.Yield();
+					}
+					else
+					{
+						Thread.SpinWait(10);
+					}
+					continue;
+				}
+
 				if (!stopwatchTotal.IsRunning) stopwatchTotal.Start();
 
 				// ---- Run sim ----
@@ -647,37 +689,41 @@ namespace DLS.Game
 				if (simChip == null) continue; // Could potentially be null for a frame when switching between chips
 				Simulator.RunSimulationStep(simChip, inputPins, audioState.simAudio);
 
-				// ---- Wait some amount of time (if needed) to try to hit the target ticks per second ----
-				while (true)
+				if (!wasSingleStep)
 				{
-					double elapsedMs = stopwatch.ElapsedTicks * (1000.0 / Stopwatch.Frequency);
-					double waitMs = targetTickDurationMs - elapsedMs;
-
-					if (waitMs <= 0) break;
-
-					// Wait some cycles before checking timer again (todo: better approach?)
-					Thread.SpinWait(10);
+					nextTickTs += ticksPerStep;
 				}
 
-				// ---- Update perf counter (measures average num ticks over last n seconds) ----
+				// ---- Update perf counter (fixed circular bucket array over last n ms) ----
 				long elapsedMsTotal = stopwatchTotal.ElapsedMilliseconds;
-				tickCounterOverTimeWindow.Enqueue(elapsedMsTotal);
-				while (tickCounterOverTimeWindow.Count > 0)
+				long b = elapsedMsTotal / bucketMs;
+				if (b > lastBucketIndex)
 				{
-					if (elapsedMsTotal - tickCounterOverTimeWindow.Peek() > performanceTimeWindowMs)
+					long delta = b - lastBucketIndex;
+					if (delta >= bucketCount)
 					{
-						tickCounterOverTimeWindow.Dequeue();
+						Array.Clear(tickBuckets, 0, bucketCount);
+						rollingTickSum = 0;
 					}
-					else break;
+					else
+					{
+						for (long k = lastBucketIndex + 1; k <= b; k++)
+						{
+							int slot = (int)(k % bucketCount);
+							rollingTickSum -= tickBuckets[slot];
+							tickBuckets[slot] = 0;
+						}
+					}
+					lastBucketIndex = b;
 				}
 
-				if (tickCounterOverTimeWindow.Count > 0)
+				tickBuckets[(int)(b % bucketCount)]++;
+				rollingTickSum++;
+
+				double windowMs = Math.Min(elapsedMsTotal, performanceTimeWindowMs);
+				if (windowMs > 0)
 				{
-					double activeWindowMs = elapsedMsTotal - tickCounterOverTimeWindow.Peek();
-					if (activeWindowMs > 0)
-					{
-						simAvgTicksPerSec = tickCounterOverTimeWindow.Count / activeWindowMs * 1000;
-					}
+					simAvgTicksPerSec = rollingTickSum * (1000.0 / windowMs);
 				}
 			}
 		}

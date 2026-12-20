@@ -274,9 +274,9 @@ namespace DLS.Graphics
 
 		static void CopyToCharBuffer(DevPinInstance pin, string text)
 		{
-			char[] chars = text.ToCharArray();
-			for (int i = 0; i < chars.Length; i++) {
-				pin.decimalDisplayCharBuffer[i] = chars[i];
+			for (int i = 0; i < text.Length; i++)
+			{
+				pin.decimalDisplayCharBuffer[i] = text[i];
 			}
 		}
 		public static void DrawPinDecValue(DevPinInstance pin)
