@@ -4,3 +4,6 @@ Our version of Sebastian Lague's Digital Logic Sim, which you can find on [itch.
 If you want to know what we are working on right now, check our [Task Management](https://nimble-pineapple-9b5.notion.site/2048ce5472ef8067a14cf50ecfb276e4?v=2048ce5472ef807e9872000c03ec9fe8).
 Feel free to open a pull request and contribute to it, we would love to add your features!
 This Community Edit is made so that you can have all the features that you love in one single repository or build.
+
+## Dedication
+This branch (`perf/optimizations`) is dedicated to my son **William**, who runs Digital Logic Sim on an 11-year-old Celeron machine. Because the previous version kept being terminated by the OS for consuming too much memory, this branch focuses on squeezing out the highest simulation and editor performance possible with the smallest memory footprint.
