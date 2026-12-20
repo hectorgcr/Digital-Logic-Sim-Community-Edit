@@ -38,7 +38,7 @@ namespace DLS.SaveSystem
 			if (projectDescription.TimeSpentSinceCreated == null) projectDescription.TimeSpentSinceCreated = new();
 			ChipLibrary chipLibrary = LoadChipLibrary(projectDescription);
 
-			SimChip.combinationalChipCaches.Clear();
+			SimChip.ClearCombinationalCaches();
 
 			return new Project(projectDescription, chipLibrary);
 		}

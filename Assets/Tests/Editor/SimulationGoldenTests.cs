@@ -77,7 +77,7 @@ namespace DLS.Tests.Editor
 			Simulator.useCaching = true;
 			Simulator.stepsPerClockTransition = 1;
 			Simulator.needsOrderPass = true;
-			SimChip.combinationalChipCaches.Clear();
+			SimChip.ClearCombinationalCaches();
 			return proj;
 		}
 
@@ -946,6 +946,78 @@ namespace DLS.Tests.Editor
 					TestCircuitHelper.Wire(2, 0, 3, 0),
 				}, shouldBeCached: true);
 			Assert.IsFalse(Simulator.BuildSimChip(fanInOut, library).CanCache());
+		}
+
+		[Test]
+		public void LutCaching_T1BoundsIdCollisionAndDisplays()
+		{
+			string nandName = ChipTypeHelper.GetName(ChipType.Nand);
+
+			// 25 inputs with shouldBeCached=true -> must NOT allocate / must return false
+			var ins25 = Enumerable.Range(0, 25).Select(i => TestCircuitHelper.Pin($"I{i}", 100 + i, 1)).ToArray();
+			var c25 = TestCircuitHelper.MakeCustomChip("LUT_25", ins25, new[] { TestCircuitHelper.Pin("O", 200, 1) },
+				null, null, shouldBeCached: true);
+			Assert.IsFalse(Simulator.BuildSimChip(c25, library).CanCache(), "25-input chip must not cache");
+
+			// 32 inputs with shouldBeCached=true -> must NOT shift-wrap
+			var ins32 = Enumerable.Range(0, 32).Select(i => TestCircuitHelper.Pin($"I{i}", 100 + i, 1)).ToArray();
+			var c32 = TestCircuitHelper.MakeCustomChip("LUT_32", ins32, new[] { TestCircuitHelper.Pin("O", 200, 1) },
+				null, null, shouldBeCached: true);
+			Assert.IsFalse(Simulator.BuildSimChip(c32, library).CanCache(), "32-input chip must not cache");
+
+			// 24 inputs with 64 outputs -> exceeds byte budget, must NOT cache
+			var ins24 = Enumerable.Range(0, 24).Select(i => TestCircuitHelper.Pin($"I{i}", 100 + i, 1)).ToArray();
+			var outs64 = Enumerable.Range(0, 64).Select(i => TestCircuitHelper.Pin($"O{i}", 300 + i, 1)).ToArray();
+			var c24x64 = TestCircuitHelper.MakeCustomChip("LUT_24x64", ins24, outs64, null, null, shouldBeCached: true);
+			Assert.IsFalse(Simulator.BuildSimChip(c24x64, library).CanCache(), "24-input 64-output chip must not cache");
+			Assert.IsFalse(SimChip.TryEstimateLutByteSize(24, 64, out _));
+			Assert.IsTrue(SimChip.TryEstimateLutByteSize(24, 2, out long bytes24x2));
+			Assert.AreEqual(128L * 1024 * 1024, bytes24x2);
+
+			// Subchip ID colliding with parent chip ID must NOT trigger false cycle detection
+			var childSameId = TestCircuitHelper.MakeCustomChip("LUT_ID_COLLIDE",
+				new[] { TestCircuitHelper.Pin("A", 10, 1), TestCircuitHelper.Pin("B", 11, 1) },
+				new[] { TestCircuitHelper.Pin("O", 12, 1) },
+				new[] { TestCircuitHelper.Sub(nandName, 1) },
+				new[] { TestCircuitHelper.Wire(10, 0, 1, 0), TestCircuitHelper.Wire(11, 0, 1, 1), TestCircuitHelper.Wire(1, 2, 12, 0) });
+			library.NotifyChipSaved(childSameId);
+			var parentSameId = TestCircuitHelper.MakeCustomChip("TOP_ID_COLLIDE",
+				new[] { TestCircuitHelper.Pin("A", 10, 1), TestCircuitHelper.Pin("B", 11, 1) },
+				new[] { TestCircuitHelper.Pin("O", 12, 1) },
+				new[] { TestCircuitHelper.Sub("LUT_ID_COLLIDE", 1) },
+				new[] { TestCircuitHelper.Wire(10, 0, 1, 10), TestCircuitHelper.Wire(11, 0, 1, 11), TestCircuitHelper.Wire(1, 12, 12, 0) });
+			var simCollide = TestCircuitHelper.BuildAndSettle(parentSameId, library);
+			Assert.IsTrue(simCollide.SubChips[0].CanCache(), "Subchip ID colliding with parent ID must still be cacheable");
+			TestCircuitHelper.SetPinValue(simCollide.InputPins[0], 1);
+			TestCircuitHelper.SetPinValue(simCollide.InputPins[1], 1);
+			TestCircuitHelper.StepMany(simCollide, 2);
+			Assert.AreEqual("0:0", TestCircuitHelper.SnapshotOutputs(simCollide));
+
+			// Touch RGB displays must NOT be cacheable
+			string touchName = ChipTypeHelper.GetName(ChipType.DisplayRGBTouch);
+			string touch8Name = ChipTypeHelper.GetName(ChipType.DisplayRGBTouch8BitColor);
+			var wrapTouch = TestCircuitHelper.MakeCustomChip("WRAP_TOUCH", null, null, new[] { TestCircuitHelper.Sub(touchName, 1) }, null);
+			var wrapTouch8 = TestCircuitHelper.MakeCustomChip("WRAP_TOUCH8", null, null, new[] { TestCircuitHelper.Sub(touch8Name, 1) }, null);
+			Assert.IsFalse(Simulator.BuildSimChip(wrapTouch, library).CanCache(), "DisplayRGBTouch wrapper must not cache");
+			Assert.IsFalse(Simulator.BuildSimChip(wrapTouch8, library).CanCache(), "DisplayRGBTouch8BitColor wrapper must not cache");
+
+			// 0-output combinational chip caches cleanly without throwing
+			var zeroOut = TestCircuitHelper.MakeCustomChip("LUT_ZERO_OUT",
+				new[] { TestCircuitHelper.Pin("A", 1, 1) }, null, null, null);
+			library.NotifyChipSaved(zeroOut);
+			var zeroTop = TestCircuitHelper.MakeCustomChip("TOP_ZERO_OUT",
+				new[] { TestCircuitHelper.Pin("A", 1, 1) }, null,
+				new[] { TestCircuitHelper.Sub("LUT_ZERO_OUT", 2) },
+				new[] { TestCircuitHelper.Wire(1, 0, 2, 1) });
+			var zeroSim = TestCircuitHelper.BuildAndSettle(zeroTop, library);
+			TestCircuitHelper.StepMany(zeroSim, 2);
+			Assert.IsTrue(SimChip.TryGetCachedLut("LUT_ZERO_OUT", out var zLut));
+			Assert.AreEqual(0, zLut.OutputPinCount);
+
+			// Invalidating child + ancestor removes both from static cache
+			SimChip.InvalidateCombinationalCache("LUT_ID_COLLIDE", new[] { "LUT_ZERO_OUT" });
+			Assert.IsFalse(SimChip.TryGetCachedLut("LUT_ID_COLLIDE", out _));
+			Assert.IsFalse(SimChip.TryGetCachedLut("LUT_ZERO_OUT", out _));
 		}
 
 		[Test]

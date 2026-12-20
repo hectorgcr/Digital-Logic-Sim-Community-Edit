@@ -204,6 +204,7 @@ namespace DLS.Game
 				chipLibrary.NotifyChipRenamed(saveChipDescription, nameOld);
 				RenameStarred(saveChipDescription.Name, nameOld, false, false);
 				EnsureChipRenamedInCollections(nameOld, saveChipDescription.Name);
+				SimChip.InvalidateCombinationalCache(nameOld, ViewedChip.AllParentChipNames);
 				UpdateAndSaveProjectDescription();
 			}
 			else
@@ -343,6 +344,8 @@ namespace DLS.Game
 		{
 			SimChip simChip = rootSimChip.GetSubChipFromID(romChip.ID);
 			simChip.UpdateInternalState(romChip.InternalData);
+			if (!string.IsNullOrEmpty(ViewedChip.ChipName))
+				SimChip.InvalidateCombinationalCache(ViewedChip.ChipName, ViewedChip.AllParentChipNames);
 		}
 
 		public void NotifyRomContentsEditedRuntime(SimChip simChip)
@@ -383,7 +386,8 @@ namespace DLS.Game
 				(constantChip.ID);
 			constantChip.InternalData[0] = value;
             simChip.UpdateInternalState(constantChip.InternalData);
-
+			if (!string.IsNullOrEmpty(ViewedChip.ChipName))
+				SimChip.InvalidateCombinationalCache(ViewedChip.ChipName, ViewedChip.AllParentChipNames);
         }
 
         public void DeleteChip(string chipToDeleteName)
@@ -403,6 +407,7 @@ namespace DLS.Game
 
 
 			UpdateAndSaveAffectedChips(chipLibrary.GetChipDescription(chipToDeleteName), null, true);
+			SimChip.ClearCombinationalCaches();
 
 			// Delete chip save file, remove from library, and update project description
 			if (description.isPlayerAddedSpecialChip(chipToDeleteName))
@@ -566,6 +571,7 @@ namespace DLS.Game
 
 					Saver.SaveChip(updatedDesc, this.description.ProjectName);
 					chipLibrary.NotifyChipSaved(updatedDesc);
+					if (willDelete || willRename) SimChip.ClearCombinationalCaches();
 				}
 			}
 		}

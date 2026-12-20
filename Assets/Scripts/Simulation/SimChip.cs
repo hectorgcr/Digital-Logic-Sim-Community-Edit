@@ -16,6 +16,37 @@ namespace DLS.Simulation
 		// If a chip has more than USER_CACHING input bits, it will never be cached. (This is, because memory requirements grow exponentially with number of input bits.)
 		public const int MAX_NUM_INPUT_BITS_WHEN_AUTO_CACHING = 12;
 		public const int MAX_NUM_INPUT_BITS_WHEN_USER_CACHING = 24;
+		public const long MAX_SINGLE_LUT_BYTES = 128L * 1024 * 1024; // 128 MiB per chip LUT
+		public const long MAX_TOTAL_LUT_BYTES = 256L * 1024 * 1024;  // 256 MiB total static LRU budget
+
+		public enum LutCacheState : byte
+		{
+			Unchecked = 0,
+			Uncacheable = 1,
+			Cached = 2
+		}
+
+		public readonly struct FlatLUT
+		{
+			public readonly uint[] Data; // length = (1 << inputBits) * OutputPinCount
+			public readonly int OutputPinCount;
+			public long ByteSize => Data == null ? 0L : (long)Data.Length * sizeof(uint);
+
+			public FlatLUT(uint[] data, int outputPinCount)
+			{
+				Data = data;
+				OutputPinCount = outputPinCount;
+			}
+		}
+
+		sealed class CacheEntry
+		{
+			public string Name;
+			public bool IsCacheable;
+			public FlatLUT Lut;
+			public LinkedListNode<CacheEntry> LruNode;
+		}
+
 		public readonly ChipType ChipType;
 		public readonly int ID;
 		public readonly string Name;
@@ -32,15 +63,99 @@ namespace DLS.Simulation
 		public int numInputsReady;
 		public SimPin[] OutputPins = Array.Empty<SimPin>();
 		public SimChip[] SubChips = Array.Empty<SimChip>();
-		// Small, purely combinational chips use a LUT for fast calculations. These are stored here. Maps the name of a chip to its LUT.
-		public static readonly Dictionary<string, (int framCacheWasMade, uint[][] LUT)> combinationalChipCaches = new();
-		public uint[][] LUT = null;
+
+		// Thread-safe bounded LRU cache for combinational custom chips.
+		static readonly object cacheLock = new();
+		static int cacheEpoch;
+		static long totalCachedLutBytes;
+		static readonly Dictionary<string, CacheEntry> combinationalChipCaches = new(ChipDescription.NameComparer);
+		static readonly LinkedList<CacheEntry> lutLru = new();
+
+		LutCacheState lutState = LutCacheState.Unchecked;
+		FlatLUT lut;
+
 		// Variables for the creating cache info popup.
 		public static bool isCreatingACache = false;
 		public static string nameOfChipWhoseCacheIsBeingCreated;
 		public static float cacheCreatingProgress;
 		// If this is set to the current frame, all cache attempts will abort until the next frame.
 		public static int disabledCacheFrame = -1;
+
+		public static void ClearCombinationalCaches()
+		{
+			lock (cacheLock)
+			{
+				cacheEpoch++;
+				combinationalChipCaches.Clear();
+				lutLru.Clear();
+				totalCachedLutBytes = 0;
+			}
+		}
+
+		public static void InvalidateCombinationalCache(string chipName, IEnumerable<string> ancestorNames = null)
+		{
+			lock (cacheLock)
+			{
+				cacheEpoch++;
+				RemoveCacheEntryLocked(chipName);
+				if (ancestorNames != null)
+				{
+					foreach (string ancestor in ancestorNames)
+					{
+						RemoveCacheEntryLocked(ancestor);
+					}
+				}
+			}
+		}
+
+		static void RemoveCacheEntryLocked(string name)
+		{
+			if (string.IsNullOrEmpty(name)) return;
+			if (combinationalChipCaches.TryGetValue(name, out CacheEntry entry))
+			{
+				if (entry.LruNode != null)
+				{
+					lutLru.Remove(entry.LruNode);
+					entry.LruNode = null;
+					totalCachedLutBytes -= entry.Lut.ByteSize;
+				}
+				combinationalChipCaches.Remove(name);
+			}
+		}
+
+		public static bool TryGetCachedLut(string name, out FlatLUT flatLut)
+		{
+			if (!string.IsNullOrEmpty(name))
+			{
+				lock (cacheLock)
+				{
+					if (combinationalChipCaches.TryGetValue(name, out CacheEntry entry) && entry.IsCacheable)
+					{
+						if (entry.LruNode != null)
+						{
+							lutLru.Remove(entry.LruNode);
+							lutLru.AddFirst(entry.LruNode);
+						}
+						flatLut = entry.Lut;
+						return true;
+					}
+				}
+			}
+			flatLut = default;
+			return false;
+		}
+
+		public static bool TryEstimateLutByteSize(int inputBits, int outputPinCount, out long bytes)
+		{
+			bytes = 0;
+			if (inputBits < 0 || inputBits > MAX_NUM_INPUT_BITS_WHEN_USER_CACHING || outputPinCount < 0)
+				return false;
+			long rows = 1L << inputBits;
+			if (outputPinCount > 0 && rows > long.MaxValue / ((long)outputPinCount * sizeof(uint)))
+				return false;
+			bytes = rows * outputPinCount * sizeof(uint);
+			return bytes <= MAX_SINGLE_LUT_BYTES;
+		}
 
 		public SimChip()
 		{
@@ -113,120 +228,176 @@ namespace DLS.Simulation
 		public bool CanCache()
 		{
 			// We don't cache builtin chips.
-			if(ChipType != ChipType.Custom)
+			if (ChipType != ChipType.Custom)
+				return false;
+			int inputBits = CalculateNumberOfInputBits();
+			// Hard upper bound prevents catastrophic allocations or int shift wrap (>= 32 bits).
+			if (inputBits > MAX_NUM_INPUT_BITS_WHEN_USER_CACHING)
 				return false;
 			// Chips with more input pins than this constant only cache if the
 			// user requests that they do.
-			if(CalculateNumberOfInputBits() > MAX_NUM_INPUT_BITS_WHEN_AUTO_CACHING)
-				if(!shouldBeCached)
-					return false;
-			// Cached inputs and outputs are int32 types, and half the bits are
-			// used for the tri-state flag for each pin, therefore if any pin
-			// is wider than 16 bits, the cached results will be innacurate.
-			if(CalculateBiggestPinWidth() > MAX_PIN_WIDTH_WHEN_CACHING)
+			if (inputBits > MAX_NUM_INPUT_BITS_WHEN_AUTO_CACHING && !shouldBeCached)
 				return false;
-			
+			// Cached inputs and outputs are packed into 32-bit values (16 data + 16 tristate),
+			// so pins wider than 16 bits cannot be represented accurately.
+			if (CalculateBiggestPinWidth() > MAX_PIN_WIDTH_WHEN_CACHING)
+				return false;
+			if (!TryEstimateLutByteSize(inputBits, OutputPins.Length, out _))
+				return false;
+
 			return IsCombinational();
 		}
 
 		// Returns true, when this chip is purely combinational / stateless. This is the case, when the outputs of this chip depend entirely on the inputs and on nothing else.
 		public bool IsCombinational()
 		{
-			// For builtin chips, they are combinational if they are not a
-			// special input/output and don't have a state that can change
-			// while being run. This must be determined by whoever is
-			// implementing the builtin chip and hard coded.
-			if(ChipType != ChipType.Custom)
+			return IsCombinational(new Dictionary<string, bool>(ChipDescription.NameComparer));
+		}
+
+		bool IsCombinational(Dictionary<string, bool> memo)
+		{
+			if (ChipType != ChipType.Custom)
 				return canBeCached;
 
-			// If any of the output pins has more than one connection, the simulation handles the conflict and randomly decides
-			// which input to use. Therefor it doesn't depend solely on the input anymore and is not cominational.
-			foreach (SimPin outputPin in OutputPins)
-			{
-				if (outputPin.numInputConnections > 1) return false;
-			}
+			bool hasName = !string.IsNullOrEmpty(Name);
+			if (hasName && memo.TryGetValue(Name, out bool cached))
+				return cached;
 
-			// Chip isn't combinational if any of the subChips inputPins has more than one connection
-			foreach (SimChip subChip in SubChips)
+			// If any output pin has more than one driver, conflict resolution is randomized.
+			for (int i = 0; i < OutputPins.Length; i++)
 			{
-				foreach (SimPin inputPin in subChip.InputPins)
+				if (OutputPins[i].numInputConnections > 1)
 				{
-					if (inputPin.numInputConnections > 1) return false;
+					if (hasName) memo[Name] = false;
+					return false;
 				}
 			}
-			
-			// Can only be combinational if all subchips are combinational
-			foreach (SimChip subChip in SubChips)
+
+			// Chip isn't combinational if any subchip input pin has more than one driver.
+			int subCount = SubChips.Length;
+			for (int i = 0; i < subCount; i++)
 			{
-				// recursively make sure, that subchip is combinational
-				if (!subChip.IsCombinational()) return false;
+				SimPin[] pins = SubChips[i].InputPins;
+				for (int j = 0; j < pins.Length; j++)
+				{
+					if (pins[j].numInputConnections > 1)
+					{
+						if (hasName) memo[Name] = false;
+						return false;
+					}
+				}
 			}
 
-			// Check for loops in wiring using topo sort
-			Dictionary<int, List<int>> graph = new();     // chipID -> list of dependent chipIDs
-			Dictionary<int, int> inDegree = new();        // chipID -> number of incoming edges
-			// Build Graph
-			foreach (SimChip chip in SubChips)
+			// Can only be combinational if all subchips are combinational.
+			for (int i = 0; i < subCount; i++)
 			{
-				int chipID = chip.ID;
-				if (!graph.ContainsKey(chipID)) graph[chipID] = new List<int>();
-				if (!inDegree.ContainsKey(chipID)) inDegree[chipID] = 0;
-
-				foreach (SimPin output in chip.OutputPins)
+				if (!SubChips[i].IsCombinational(memo))
 				{
-					foreach (SimPin target in output.ConnectedTargetPins)
+					if (hasName) memo[Name] = false;
+					return false;
+				}
+			}
+
+			if (subCount == 0)
+			{
+				if (hasName) memo[Name] = true;
+				return true;
+			}
+
+			// Check for loops in wiring using O(V + E) Kahn's topological sort keyed by SubChips index.
+			Dictionary<int, int> idToIndex = subCount >= 16 ? new Dictionary<int, int>(subCount) : null;
+			if (idToIndex != null)
+			{
+				for (int i = 0; i < subCount; i++)
+				{
+					idToIndex[SubChips[i].ID] = i;
+				}
+			}
+
+			List<int>[] adj = new List<int>[subCount];
+			int[] inDegree = new int[subCount];
+			HashSet<int> seenEdges = new();
+
+			for (int i = 0; i < subCount; i++)
+			{
+				SimChip chip = SubChips[i];
+				seenEdges.Clear();
+				SimPin[] outputs = chip.OutputPins;
+
+				for (int o = 0; o < outputs.Length; o++)
+				{
+					SimPin[] targets = outputs[o].ConnectedTargetPins;
+					for (int t = 0; t < targets.Length; t++)
 					{
-						SimChip targetChip = target.parentChip;
-						if (targetChip == null) continue;
-						// A subchip connects to itself, obviously creating a loop.
-						if(targetChip.ID == chipID)
-							return false;
-						// Add edge: chip -> targetChip
-						if (!graph[chipID].Contains(targetChip.ID))
+						SimChip targetChip = targets[t].parentChip;
+						// Parent custom chip's own output pins have parentChip == this (and could collide by ID with a subchip).
+						if (targetChip == null || ReferenceEquals(targetChip, this)) continue;
+						if (ReferenceEquals(targetChip, chip))
 						{
-							graph[chipID].Add(targetChip.ID);
+							if (hasName) memo[Name] = false;
+							return false;
+						}
 
-							// Update in-degree for topological sort
-							if (!inDegree.ContainsKey(targetChip.ID)) inDegree[targetChip.ID] = 0;
+						int targetIdx = -1;
+						if (idToIndex != null)
+						{
+							if (!idToIndex.TryGetValue(targetChip.ID, out targetIdx)) continue;
+						}
+						else
+						{
+							for (int k = 0; k < subCount; k++)
+							{
+								if (ReferenceEquals(SubChips[k], targetChip))
+								{
+									targetIdx = k;
+									break;
+								}
+							}
+							if (targetIdx < 0) continue;
+						}
 
-							inDegree[targetChip.ID]++;
+						if (seenEdges.Add(targetIdx))
+						{
+							adj[i] ??= new List<int>(4);
+							adj[i].Add(targetIdx);
+							inDegree[targetIdx]++;
 						}
 					}
 				}
 			}
-			// Run topo sort
+
 			Queue<int> zeroInDegree = new();
-			foreach (var kvp in inDegree)
+			for (int i = 0; i < subCount; i++)
 			{
-				if (kvp.Value == 0) zeroInDegree.Enqueue(kvp.Key);
+				if (inDegree[i] == 0) zeroInDegree.Enqueue(i);
 			}
+
 			int visitedCount = 0;
 			while (zeroInDegree.Count > 0)
 			{
-				int chipID = zeroInDegree.Dequeue();
+				int idx = zeroInDegree.Dequeue();
 				visitedCount++;
-
-				if (!graph.ContainsKey(chipID)) continue;
-
-				foreach (int neighborID in graph[chipID])
+				List<int> neighbors = adj[idx];
+				if (neighbors == null) continue;
+				for (int n = 0; n < neighbors.Count; n++)
 				{
-					inDegree[neighborID]--;
-					if (inDegree[neighborID] == 0) zeroInDegree.Enqueue(neighborID);
+					int next = neighbors[n];
+					inDegree[next]--;
+					if (inDegree[next] == 0) zeroInDegree.Enqueue(next);
 				}
 			}
 
-			// If we couldn't visit all chips, a cycle exists
-			if (visitedCount != inDegree.Count) return false;
-
-			return true;
+			bool isAcyclic = visitedCount == subCount;
+			if (hasName) memo[Name] = isAcyclic;
+			return isAcyclic;
 		}
 
 		public int CalculateNumberOfInputBits()
 		{
 			int numberOfBits = 0;
-			foreach (SimPin pin in InputPins)
+			for (int i = 0; i < InputPins.Length; i++)
 			{
-				numberOfBits += (int)pin.State.size;
+				numberOfBits += InputPins[i].State.size;
 			}
 			return numberOfBits;
 		}
@@ -234,104 +405,123 @@ namespace DLS.Simulation
 		public int CalculateBiggestPinWidth()
 		{
 			int biggestPinWidth = 0;
-			foreach(SimPin pin in InputPins.Concat(OutputPins))
+			for (int i = 0; i < InputPins.Length; i++)
 			{
-				if(pin.State.size > biggestPinWidth)
-				{
-					biggestPinWidth = pin.State.size;
-				}
+				if (InputPins[i].State.size > biggestPinWidth)
+					biggestPinWidth = InputPins[i].State.size;
+			}
+			for (int i = 0; i < OutputPins.Length; i++)
+			{
+				if (OutputPins[i].State.size > biggestPinWidth)
+					biggestPinWidth = OutputPins[i].State.size;
 			}
 			return biggestPinWidth;
 		}
-    
+
 		public void ResetReceivedFlagsOnThisChipsPins()
 		{
-			foreach(SimPin pin in InputPins)
+			for (int i = 0; i < InputPins.Length; i++)
 			{
-				pin.numInputsReceivedThisFrame = 0;
+				InputPins[i].numInputsReceivedThisFrame = 0;
 			}
-			foreach (SimPin pin in OutputPins)
+			for (int i = 0; i < OutputPins.Length; i++)
 			{
-				pin.numInputsReceivedThisFrame = 0;
+				OutputPins[i].numInputsReceivedThisFrame = 0;
 			}
 		}
 
 		public void ResetReceivedFlagsOnChildrensPins()
 		{
-			foreach (SimChip subChip in SubChips)
+			for (int i = 0; i < SubChips.Length; i++)
 			{
-				subChip.ResetReceivedFlagsOnThisChipsPins();
+				SubChips[i].ResetReceivedFlagsOnThisChipsPins();
 			}
 		}
 
 		public void ResetReceivedFlagsOnAllPins()
 		{
 			ResetReceivedFlagsOnThisChipsPins();
-			foreach (SimChip subChip in SubChips)
+			for (int i = 0; i < SubChips.Length; i++)
 			{
-				subChip.ResetReceivedFlagsOnAllPins();
+				SubChips[i].ResetReceivedFlagsOnAllPins();
 			}
 		}
-		
+
 		public static void AbortCache()
 		{
 			disabledCacheFrame = Simulator.simulationFrame;
 		}
-		// Returns true if it needed to fully recalculate the lookup table, which
-		// should indicate to parent chips that they need to recalculate theirs as well.
-		public int CalculateLUT()
+
+		void EnsureLutLoaded()
 		{
-			bool ShouldAbort()
+			if (lutState != LutCacheState.Unchecked) return;
+			if (disabledCacheFrame == Simulator.simulationFrame) return;
+			if (string.IsNullOrEmpty(Name))
 			{
-				// Stop calculating this frame.
-				return disabledCacheFrame == Simulator.simulationFrame;
+				lutState = LutCacheState.Uncacheable;
+				return;
 			}
 
-			if(ShouldAbort())
-				return -1;
-
-			int newestChild = -1;
-			foreach (SimChip chip in SubChips)
+			// Fast-path O(1) lookup before walking SubChips.
+			lock (cacheLock)
 			{
-				newestChild = Math.Max(chip.CalculateLUT(), newestChild);
-			}
-			
-			if(combinationalChipCaches.ContainsKey(Name))
-			{
-				(int frameCacheWasMade, uint[][] LUT) = combinationalChipCaches[Name];
-				if(frameCacheWasMade >= newestChild)
-				{	
-					// LUT being null in the main dictionary means the chip
-					// could not be cached. LUT being null in this chip instance
-					// however means that caching hasn't been attempted, so
-					// instead an empty array indicates the chip could not be
-					// cached.
-					if(LUT == null)
-						this.LUT = Array.Empty<uint[]>();
+				if (combinationalChipCaches.TryGetValue(Name, out CacheEntry existing))
+				{
+					if (existing.LruNode != null)
+					{
+						lutLru.Remove(existing.LruNode);
+						lutLru.AddFirst(existing.LruNode);
+					}
+					if (existing.IsCacheable)
+					{
+						lut = existing.Lut;
+						lutState = LutCacheState.Cached;
+					}
 					else
-						this.LUT = LUT;
-					return frameCacheWasMade;
+					{
+						lutState = LutCacheState.Uncacheable;
+					}
+					return;
 				}
 			}
-			// Either we haven't been cached yet, or one of our descendants has
-			// since the last time we did, so we need to recache.
-			int currentFrame = Simulator.simulationFrame;
-			if(!CanCache())
+
+			int startEpoch = System.Threading.Volatile.Read(ref cacheEpoch);
+
+			if (!CanCache())
 			{
-				LUT = Array.Empty<uint[]>();
-				combinationalChipCaches[Name] = (currentFrame, null);
-				return currentFrame;
+				lutState = LutCacheState.Uncacheable;
+				lock (cacheLock)
+				{
+					if (cacheEpoch == startEpoch)
+					{
+						RemoveCacheEntryLocked(Name);
+						combinationalChipCaches[Name] = new CacheEntry { Name = Name, IsCacheable = false };
+					}
+				}
+				return;
 			}
 
-			if(ShouldAbort())
+			if (disabledCacheFrame == Simulator.simulationFrame) return;
+
+			// Warm direct custom children before setting isCreatingACache so nested calls cannot clobber the flag.
+			for (int i = 0; i < SubChips.Length; i++)
 			{
-				return -1;
+				if (!SubChips[i].IsBuiltin)
+				{
+					SubChips[i].EnsureLutLoaded();
+					if (disabledCacheFrame == Simulator.simulationFrame) return;
+				}
 			}
+
+			int inputBits = CalculateNumberOfInputBits();
+			int numInputs = 1 << inputBits;
+			int numOutputs = OutputPins.Length;
+			uint[] data = numOutputs == 0 ? Array.Empty<uint>() : new uint[numInputs * numOutputs];
 
 			nameOfChipWhoseCacheIsBeingCreated = Name;
 			cacheCreatingProgress = 0;
 			isCreatingACache = true;
-			// Buffer current Input
+
 			uint[] bufferedInput = new uint[InputPins.Length];
 			for (int i = 0; i < bufferedInput.Length; i++)
 			{
@@ -340,76 +530,100 @@ namespace DLS.Simulation
 
 			try
 			{
-				// Cache this chip
-				int numberOfPossibleInputs = 1 << CalculateNumberOfInputBits();
-				uint[][] LUT = new uint[numberOfPossibleInputs][];
-				for (int input = 0; input < numberOfPossibleInputs; input++)
+				for (int input = 0; input < numInputs; input++)
 				{
-					ResetReceivedFlagsOnThisChipsPins(); // Make sure the chip only recieves our new input
-					// Set all inputPins to their part of the input
+					ResetReceivedFlagsOnThisChipsPins();
 					int tempInput = input;
 					for (int i = 0; i < InputPins.Length; i++)
 					{
-						uint mask = ((uint)1 << InputPins[i].State.size) - 1;
-						InputPins[i].State.SetShort((uint)(tempInput & mask));
-						tempInput >>= (int)InputPins[i].State.size;
+						int pinSize = InputPins[i].State.size;
+						uint mask = (1u << pinSize) - 1u;
+						InputPins[i].State.SetShort((uint)tempInput & mask);
+						tempInput >>= pinSize;
 					}
-					Simulator.StepChip(this); // Calculate Result
 
-					// Store output into cache
-					int numberOfOutputPins = OutputPins.Length;
-					uint[] outputs = new uint[numberOfOutputPins];
-					for (int i = 0; i < numberOfOutputPins; i++)
+					Simulator.StepChip(this);
+
+					int rowOffset = input * numOutputs;
+					for (int i = 0; i < numOutputs; i++)
 					{
-						outputs[i] = OutputPins[i].State.GetShort();
+						data[rowOffset + i] = OutputPins[i].State.GetShort();
 					}
-					LUT[input] = outputs;
-					cacheCreatingProgress = (float)input / numberOfPossibleInputs;
-					// Cancel the caching, if something ordered the caching to be stopped
-					if(ShouldAbort())
-						return -1;
+
+					if ((input & 255) == 0)
+					{
+						cacheCreatingProgress = (float)input / numInputs;
+					}
+					if (disabledCacheFrame == Simulator.simulationFrame)
+						return;
 				}
-				combinationalChipCaches[Name] = (currentFrame, LUT);
-				this.LUT = LUT;
-				return currentFrame;
-			}finally
+			}
+			finally
 			{
-				// Reload buffered Input
-				ResetReceivedFlagsOnAllPins(); // Make sure the chip only recieves our new input
+				ResetReceivedFlagsOnAllPins();
 				for (int i = 0; i < bufferedInput.Length; i++)
 				{
 					InputPins[i].State.SetShort(bufferedInput[i]);
 				}
 				isCreatingACache = false;
 			}
+
+			FlatLUT flat = new(data, numOutputs);
+			lock (cacheLock)
+			{
+				if (cacheEpoch != startEpoch) return;
+
+				RemoveCacheEntryLocked(Name);
+				while (totalCachedLutBytes + flat.ByteSize > MAX_TOTAL_LUT_BYTES && lutLru.Count > 0)
+				{
+					LinkedListNode<CacheEntry> tail = lutLru.Last;
+					CacheEntry evicted = tail.Value;
+					lutLru.RemoveLast();
+					evicted.LruNode = null;
+					totalCachedLutBytes -= evicted.Lut.ByteSize;
+					combinationalChipCaches.Remove(evicted.Name);
+				}
+
+				CacheEntry newEntry = new() { Name = Name, IsCacheable = true, Lut = flat };
+				if (flat.ByteSize > 0)
+				{
+					newEntry.LruNode = lutLru.AddFirst(newEntry);
+					totalCachedLutBytes += flat.ByteSize;
+				}
+				combinationalChipCaches[Name] = newEntry;
+				lut = flat;
+				lutState = LutCacheState.Cached;
+			}
 		}
 
 		public bool TryProcessingFromCache()
 		{
-			if(LUT == null)
+			if (lutState == LutCacheState.Unchecked)
 			{
-				CalculateLUT();
-				// Calculating the lookup table was aborted.
-				if(LUT == null)
-					return false;
+				EnsureLutLoaded();
+				if (lutState != LutCacheState.Cached) return false;
 			}
-			// The chip couldn't be cached.
-			if(LUT.Length == 0)
+			else if (lutState == LutCacheState.Uncacheable)
+			{
 				return false;
+			}
 
 			int input = 0;
 			for (int i = InputPins.Length - 1; i >= 0; i--)
 			{
-				// Fails if at least one input is in TriState (as these are not cached)
-				if(InputPins[i].State.GetShort() >> 16 != 0)
-					return false;
-				input <<= (int)InputPins[i].State.size;
-				input |= (int)InputPins[i].State.GetShort();
+				uint raw = InputPins[i].State.GetShort();
+				// Tri-stated inputs are not stored in the LUT.
+				if ((raw >> 16) != 0) return false;
+				int pinSize = InputPins[i].State.size;
+				input = (input << pinSize) | (int)(raw & BitArrayHelper.PreComputedSHORTMasks[pinSize]);
 			}
-			uint[] outputs = LUT[input];
-			for (int i = 0; i < outputs.Length; i++)
+
+			int numOutputs = lut.OutputPinCount;
+			int rowOffset = input * numOutputs;
+			uint[] data = lut.Data;
+			for (int i = 0; i < numOutputs; i++)
 			{
-				OutputPins[i].State.SetShort(outputs[i]);
+				OutputPins[i].State.SetShort(data[rowOffset + i]);
 			}
 			return true;
 		}

@@ -99,7 +99,7 @@ namespace DLS.Tests.Editor
 					.Concat(outs4.Select(p => TestCircuitHelper.Wire(1, p.ID, p.ID, 0)))
 					.ToArray());
 			library.NotifyChipSaved(lut18);
-			SimChip.combinationalChipCaches.Clear();
+			SimChip.ClearCombinationalCaches();
 			Simulator.useCaching = true;
 			SimChip lutSim = Simulator.BuildSimChip(lut18Top, library);
 			TestCircuitHelper.StepMany(lutSim, 1, audio); // order pass
@@ -113,7 +113,7 @@ namespace DLS.Tests.Editor
 
 		static void BenchBuildAndStep(string label, ChipDescription desc, ChipLibrary library, int steps, SimAudio audio)
 		{
-			SimChip.combinationalChipCaches.Clear();
+			SimChip.ClearCombinationalCaches();
 			Simulator.Reset();
 			long memBefore = GC.GetTotalMemory(true);
 			Stopwatch swBuild = Stopwatch.StartNew();

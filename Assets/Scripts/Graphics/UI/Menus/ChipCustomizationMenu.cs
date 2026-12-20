@@ -41,6 +41,11 @@ namespace DLS.Graphics
         public static readonly UIHandle ID_LayoutOptions = new("CustomizeMenu_LayoutOptions");
 		static readonly Func<string, bool> hexStringInputValidator = ValidateHexStringInput;
 		public static bool isCustomLayout;
+		static bool cachedIsCombinational;
+		static int cachedInputBits;
+		static int cachedBiggestPinWidth;
+		static bool cachedFitsLutBudget;
+
         public static void OnMenuOpened()
 		{
 			DevChipInstance chip = Project.ActiveProject.ViewedChip;
@@ -48,6 +53,22 @@ namespace DLS.Graphics
 			CustomizationSceneDrawer.OnCustomizationMenuOpened();
 			displayLabelString = $"DISPLAYS ({subChipsWithDisplays.Length}):";
             isCustomLayout = false;
+
+			SimChip simChip = chip.SimChip;
+			if (simChip != null)
+			{
+				cachedIsCombinational = simChip.IsCombinational();
+				cachedInputBits = simChip.CalculateNumberOfInputBits();
+				cachedBiggestPinWidth = simChip.CalculateBiggestPinWidth();
+				cachedFitsLutBudget = SimChip.TryEstimateLutByteSize(cachedInputBits, simChip.OutputPins.Length, out _);
+			}
+			else
+			{
+				cachedIsCombinational = false;
+				cachedInputBits = 0;
+				cachedBiggestPinWidth = 0;
+				cachedFitsLutBudget = false;
+			}
 
             InitUIFromChipDescription();
 		}
@@ -126,16 +147,19 @@ namespace DLS.Graphics
 
 			// ---- Chip caching UI ----
 			UI.DrawText("Chip Caching:", UIThemeLibrary.DefaultFont, UIThemeLibrary.FontSizeDefault, NextPos(1), Anchor.TopLeft, Color.white);
-			SimChip chip = Project.ActiveProject.ViewedChip.SimChip;
-			if (chip.IsCombinational())
+			if (cachedIsCombinational)
 			{
-				int numberOfInputBits = chip.CalculateNumberOfInputBits();
-				if (numberOfInputBits <= SimChip.MAX_NUM_INPUT_BITS_WHEN_AUTO_CACHING)
+				if (cachedBiggestPinWidth > SimChip.MAX_PIN_WIDTH_WHEN_CACHING || !cachedFitsLutBudget)
+				{
+					UI.DrawText("This chip cannot be cached.", UIThemeLibrary.DefaultFont,
+						UIThemeLibrary.FontSizeSmall, NextPos(), Anchor.TopLeft, Color.white);
+				}
+				else if (cachedInputBits <= SimChip.MAX_NUM_INPUT_BITS_WHEN_AUTO_CACHING)
 				{
 					UI.DrawText("This chip is being cached.", UIThemeLibrary.DefaultFont,
 						UIThemeLibrary.FontSizeSmall, NextPos(), Anchor.TopLeft, Color.white);
 				}
-				else if (numberOfInputBits <= SimChip.MAX_NUM_INPUT_BITS_WHEN_USER_CACHING)
+				else if (cachedInputBits <= SimChip.MAX_NUM_INPUT_BITS_WHEN_USER_CACHING)
 				{
 					int shouldBeCachedNum = UI.WheelSelector(ID_CachingOptions, cachingOptions, NextPos(),
 						new Vector2(pw, DrawSettings.ButtonHeight), theme.OptionsWheel, Anchor.TopLeft);

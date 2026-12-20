@@ -220,7 +220,7 @@ namespace DLS.Game
 
 			RegenerateParentChipNamesHash();
 
-			SimChip.combinationalChipCaches.Remove(savedDescription.Name);
+			SimChip.InvalidateCombinationalCache(savedDescription.Name, AllParentChipNames);
 		}
 
 		public void AddNewSubChip(SubChipInstance subChip, bool isLoading)
