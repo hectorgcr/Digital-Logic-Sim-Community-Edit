@@ -6,6 +6,9 @@
     "GUID:2b65bcfb6aad3f1459e94b356ff58293",
     "GUID:d4f8eab5cdd4a544c9923829818c11c0"
   ],
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ],
   "includePlatforms": [
     "Editor"
   ],
