@@ -11,9 +11,12 @@ namespace DLS.Graphics
 			// At 1, wires are spaced apart by their thickness. This can cause slight slivers to appear though due to antialiasing, so it helps to smoosh them together slightly 
 			const float thicknessOffsetT = 0.925f;
 
-			// Ensure initialized
-			foreach (WireInstance.BitWire bitWire in bitWires)
+			int wiresToDraw = System.Math.Min(bitWires.Length, SubChipInstance.GetVisibleBitWireCount(wire.bitCount));
+
+			// Ensure initialized for visible wires only
+			for (int bitIndex = 0; bitIndex < wiresToDraw; bitIndex++)
 			{
+				WireInstance.BitWire bitWire = bitWires[bitIndex];
 				if (bitWire.Points == null || bitWire.Points.Length != wire.WirePointCount)
 				{
 					bitWire.Points = new Vector2[wire.WirePointCount];
@@ -21,8 +24,6 @@ namespace DLS.Graphics
 			}
 
 			Vector2 dirPrev = Vector2.zero;
-			int numBits = bitWires.Length;
-			int wiresToDraw = (int)(numBits * (SubChipInstance.GetPinDepthMultiplier(wire.bitCount)));
 			float offsetSign = 1;
 
 			// Create layout

@@ -1077,6 +1077,34 @@ namespace DLS.Tests.Editor
 		}
 
 		[Test]
+		public void WireInstance_BitWiresVisibleCount()
+		{
+			(int bits, int expected)[] cases =
+			{
+				(1, 1), (8, 8), (64, 64), (72, 9),
+				(512, 64), (4096, 64), (8192, 16), (65024, 127)
+			};
+
+			foreach (var (bits, expected) in cases)
+			{
+				PinBitCount bc = (PinBitCount)bits;
+				Assert.AreEqual(expected, SubChipInstance.GetVisibleBitWireCount(bc), $"bits={bits}");
+				DevPinInstance src = new(TestCircuitHelper.Pin("IN", 1, bits), true);
+				DevPinInstance dst = new(TestCircuitHelper.Pin("OUT", 2, bits), false);
+				WireInstance wire = new(
+					new WireInstance.ConnectionInfo { pin = src.Pin },
+					new WireInstance.ConnectionInfo { pin = dst.Pin },
+					new[] { Vector2.zero, Vector2.right, new Vector2(1, 1) }, 0);
+				Assert.AreEqual(expected, wire.BitWires.Length, $"BitWires.Length for bits={bits}");
+				DLS.Graphics.WireLayoutHelper.CreateMultiBitWireLayout(wire.BitWires, wire, 0.03f);
+				for (int i = 0; i < wire.BitWires.Length; i++)
+				{
+					Assert.AreEqual(3, wire.BitWires[i].Points.Length);
+				}
+			}
+		}
+
+		[Test]
 		public void DevChipInstance_WireAddDeleteUndoRedo()
 		{
 			string nandName = ChipTypeHelper.GetName(ChipType.Nand);

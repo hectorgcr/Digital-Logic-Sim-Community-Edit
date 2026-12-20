@@ -485,7 +485,13 @@ namespace DLS.Game
 
 		public static float GetPinDepthMultiplier(PinBitCount bitCount)
 		{
-			return (float)Math.Pow(8, -bitCount.GetTier());
+			return 1f / (1 << (3 * bitCount.GetTier()));
+		}
+
+		public static int GetVisibleBitWireCount(PinBitCount bitCount)
+		{
+			int count = bitCount.BitCount >> (3 * bitCount.GetTier());
+			return Math.Max(1, count);
 		}
 
 		// Split chip name into two lines (if contains a space character)

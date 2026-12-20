@@ -1088,7 +1088,7 @@ namespace DLS.Graphics
 
 			WireLayoutHelper.CreateMultiBitWireLayout(wire.BitWires, wire, WireThickness);
 
-			int length = wire.BitWires.Length / (wire.bitCount <= 64 ? 1 : wire.bitCount <=512 ? 8 : 64);
+			int length = wire.BitWires.Length;
 			// Draw
 			for (int bitIndex = 0; bitIndex < length; bitIndex++)
 			{
