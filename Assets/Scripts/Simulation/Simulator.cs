@@ -78,8 +78,8 @@ namespace DLS.Simulation
 				try
 				{
 					SimPin simPin = rootSimChip.GetSimPinFromAddress(input.Pin.Address);
-					input.Pin.State = input.Pin.PlayerInputState;
-					simPin.State.CopyFrom(input.Pin.PlayerInputState);
+					input.Pin.State.CopyFrom(in input.Pin.PlayerInputState);
+					simPin.State.CopyFrom(in input.Pin.PlayerInputState);
 				}
 				catch (Exception)
 				{
@@ -324,7 +324,7 @@ namespace DLS.Simulation
 				{
 					SimPin outputPin = chip.OutputPins[0];	
 
-					if (chip.InputPins[1].State.SmallHigh()) outputPin.State = chip.InputPins[0].State;
+					if (chip.InputPins[1].State.SmallHigh()) outputPin.State.CopyFrom(in chip.InputPins[0].State);
 					else outputPin.State.a = 0b_0000_0000_0000_0001___0000_0000_0000_0000;
 
 					break;
@@ -683,7 +683,7 @@ namespace DLS.Simulation
 					if (ChipTypeHelper.IsBusOriginType(chip.ChipType))
 					{
 						SimPin inputPin = chip.InputPins[0];
-						chip.OutputPins[0].State.CopyFrom(inputPin.State);
+						chip.OutputPins[0].State.CopyFrom(in inputPin.State);
 					}
 
 					break;

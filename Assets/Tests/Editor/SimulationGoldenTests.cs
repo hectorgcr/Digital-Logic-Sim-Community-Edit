@@ -126,19 +126,16 @@ namespace DLS.Tests.Editor
 
 		public static void SetPinWide(ref PinStateValue state, ulong[] values, ulong[] tristates)
 		{
-			// Set bit-by-bit via public helpers / direct access compatible across T0 and T2
-			int size = state.size;
-			for (int b = 0; b < size; b++)
+			state.EnsureBigWords();
+			Array.Clear(state.BigWords, 0, state.BigWords.Length);
+			int words = PinStateValue.WordCount(state.size);
+			int lastRem = state.size & 63;
+			ulong lastMask = lastRem == 0 ? ulong.MaxValue : (1UL << lastRem) - 1UL;
+			for (int w = 0; w < words; w++)
 			{
-				int w = b >> 6;
-				int bit = b & 63;
-				bool v = values != null && w < values.Length && ((values[w] >> bit) & 1UL) != 0;
-				bool t = tristates != null && w < tristates.Length && ((tristates[w] >> bit) & 1UL) != 0;
-				if (state.BigValues != null)
-				{
-					state.BigValues.Set(b, v);
-					state.BigTristates.Set(b, t);
-				}
+				ulong mask = w == words - 1 ? lastMask : ulong.MaxValue;
+				if (values != null && w < values.Length) state.BigWords[w] = values[w] & mask;
+				if (tristates != null && w < tristates.Length) state.BigWords[words + w] = tristates[w] & mask;
 			}
 		}
 
@@ -1018,6 +1015,65 @@ namespace DLS.Tests.Editor
 			SimChip.InvalidateCombinationalCache("LUT_ID_COLLIDE", new[] { "LUT_ZERO_OUT" });
 			Assert.IsFalse(SimChip.TryGetCachedLut("LUT_ID_COLLIDE", out _));
 			Assert.IsFalse(SimChip.TryGetCachedLut("LUT_ZERO_OUT", out _));
+		}
+
+		[Test]
+		public void WidePins_ZeroAllocAndNoAliasing()
+		{
+			// 256-bit merge -> bus (with conflict) -> split must allocate 0 B across 1,000 steps
+			library.NotifyChipSaved(TestCircuitHelper.CreateCustomMergeChip("ZA_M256", 64, 256));
+			library.NotifyChipSaved(TestCircuitHelper.CreateCustomBusChip("ZA_B256", 256));
+			library.NotifyChipSaved(TestCircuitHelper.CreateCustomSplitChip("ZA_S256", 256, 64));
+			var ins = Enumerable.Range(0, 4).Select(i => TestCircuitHelper.Pin($"I{i}", 10 + i, 64)).ToArray();
+			var outs = Enumerable.Range(0, 4).Select(i => TestCircuitHelper.Pin($"O{i}", 20 + i, 64)).ToArray();
+			var wires = new List<WireDescription>();
+			for (int i = 0; i < 4; i++)
+			{
+				wires.Add(TestCircuitHelper.Wire(10 + i, 0, 1, i));
+				wires.Add(TestCircuitHelper.Wire(3, i + 1, 20 + i, 0));
+			}
+			wires.Add(TestCircuitHelper.Wire(1, 4, 2, 0));
+			wires.Add(TestCircuitHelper.Wire(1, 4, 2, 0));
+			wires.Add(TestCircuitHelper.Wire(2, 1, 3, 0));
+			var top256 = TestCircuitHelper.MakeCustomChip("ZA_TOP256", ins, outs, new[]
+			{
+				TestCircuitHelper.Sub("ZA_M256", 1),
+				TestCircuitHelper.Sub("ZA_B256", 2),
+				TestCircuitHelper.Sub("ZA_S256", 3),
+			}, wires.ToArray());
+
+			SimChip sim = Simulator.BuildSimChip(top256, library);
+			SimAudio audio = new();
+			TestCircuitHelper.StepMany(sim, 3, audio); // warmup
+			long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+			TestCircuitHelper.StepMany(sim, 1000, audio);
+			long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+			Assert.AreEqual(0L, allocAfter - allocBefore, "256-bit merge/bus/split/conflict must allocate 0 B/step");
+
+			// No-aliasing check: 128-bit source pin driving a conflicting target must remain unchanged
+			var aliasTop = TestCircuitHelper.MakeCustomChip("ALIAS_128",
+				new[] { TestCircuitHelper.Pin("A", 1, 128), TestCircuitHelper.Pin("B", 2, 128) },
+				new[] { TestCircuitHelper.Pin("O", 3, 128) },
+				Array.Empty<SubChipDescription>(),
+				new[] { TestCircuitHelper.Wire(1, 0, 3, 0), TestCircuitHelper.Wire(2, 0, 3, 0) });
+			SimChip aliasSim = Simulator.BuildSimChip(aliasTop, library);
+			TestCircuitHelper.SetPinWide(ref aliasSim.InputPins[0].State, new[] { 0x1122334455667788UL, 0x99AABBCCDDEEFF00UL }, new[] { 0UL, 0UL });
+			TestCircuitHelper.SetPinWide(ref aliasSim.InputPins[1].State, new[] { 0UL, 0UL }, new[] { 0UL, 0UL });
+			string origA = TestCircuitHelper.FormatPinState(in aliasSim.InputPins[0].State);
+			TestCircuitHelper.StepMany(aliasSim, 10, audio);
+			Assert.AreEqual(origA, TestCircuitHelper.FormatPinState(in aliasSim.InputPins[0].State), "Source pin BigWords must not alias target");
+			Assert.IsFalse(ReferenceEquals(aliasSim.InputPins[0].State.BigWords, aliasSim.OutputPins[0].State.BigWords));
+
+			// Verify MakeFromValueAndFlags & IsValueBiggerThanInt & 1-bit GetTristatedValue
+			PinStateValue ps1 = default;
+			ps1.MakeFromValueAndFlags((PinBitCount)1, 1, 0);
+			Assert.AreEqual((ushort)PinStateValue.LOGIC_HIGH, ps1.GetTristatedValue(0));
+			ps1.MakeFromValueAndFlags((PinBitCount)1, 0, 1);
+			Assert.AreEqual((ushort)PinStateValue.LOGIC_DISCONNECTED, ps1.GetTristatedValue(0));
+			PinStateValue ps64 = default;
+			ps64.MakeFromPinBitCount((PinBitCount)64);
+			TestCircuitHelper.SetPinWide(ref ps64, new[] { 1UL << 32 }, new[] { 0UL });
+			Assert.IsTrue(ps64.IsValueBiggerThanInt(), "2^32 must report bigger than uint32");
 		}
 
 		[Test]

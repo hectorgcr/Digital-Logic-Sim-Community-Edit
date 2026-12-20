@@ -83,108 +83,54 @@ namespace DLS.Simulation
         };
 
 
-        public static BitArray NonMutativeOR(BitArray A, BitArray B)
+        public static ulong ReadBits(ulong[] words, int wordOffset, int bitIndex, int bitCount)
         {
-            BitArray temp = new BitArray(A);
-            temp.Or(B);
-            return temp;
-        }
-        
-        public static BitArray NonMutativeAND(BitArray A, BitArray B)
-        {
-            BitArray temp = new BitArray(A);
-            temp.And(B);
-            return temp;
-        }
-
-        public static BitArray NonMutativeNOT(BitArray A)
-        {
-            BitArray temp = new BitArray(A);
-            temp.Not();
-            return temp;
-        }
-
-        public static BitArray TrueBitArray(int length)
-        {
-            BitArray array = new BitArray(length);
-            array.SetAll(true);
-            return array;
-        }
-
-        public static ushort GetUShortAtIndexOfMaxLength(BitArray state, int index, int maxLength)
-        {
-            int len = Mathf.Min(maxLength + index, state.Count, 16 + index);
-            ushort n = 0;
-            for (int i = index; i < len ; i++)
+            int w = wordOffset + (bitIndex >> 6);
+            int shift = bitIndex & 63;
+            ulong val = words[w] >> shift;
+            if (shift + bitCount > 64)
             {
-                if (state.Get(i))
-                    n |= (ushort)(1 << (i-index));
+                val |= words[w + 1] << (64 - shift);
             }
-            return n;
+            ulong mask = bitCount == 64 ? ulong.MaxValue : (1UL << bitCount) - 1UL;
+            return val & mask;
         }
 
-        public static uint GetUIntAtIndexOfMaxLength(BitArray state, int index, int maxLength)
+        // Assumes destination bits in [bitIndex, bitIndex + bitCount) are already zeroed.
+        public static void WriteBits(ulong[] words, int wordOffset, int bitIndex, int bitCount, ulong value)
         {
-            int len = Mathf.Min(maxLength + index, state.Count, 32 + index);
-            uint n = 0;
-            for (int i = index; i < len; i++)
+            ulong mask = bitCount == 64 ? ulong.MaxValue : (1UL << bitCount) - 1UL;
+            ulong masked = value & mask;
+            int w = wordOffset + (bitIndex >> 6);
+            int shift = bitIndex & 63;
+            words[w] |= masked << shift;
+            if (shift + bitCount > 64)
             {
-                if (state.Get(i))
-                    n |= (uint)(1 << (i - index));
-            }
-            return n;
-        }
-
-
-        public static uint GetFirstUIntFromByteArray(BitArray state)
-        {
-            int len = Math.Min(32, state.Count);
-            uint n = 0;
-            for (byte i = 0; i < len; i++)
-            {
-                if (state.Get(i))
-                    n |= (uint)(1 << i);
-            }
-            return n;
-        }
-
-        public static BitArray GetBitArrayOfMaxLengthStartingAtIndex(BitArray state, int index, int length)
-        {
-            BitArray bitArray = new BitArray(length);
-            int len = Mathf.Min(length + index, state.Length);
-            for(int i = index;i < len;i++)
-            {
-                bitArray[i - index] = state[i];
-            }
-            return bitArray;
-        }
-
-        public static void SetNBitsAtIndex(ref BitArray state, BitArray source, int index, int length)
-        {
-            int len = Mathf.Min(index + length, state.Length, index + source.Length);
-            for (int i = index; i < len; i++)
-            {
-                state.Set(i, source[i-index]);
+                words[w + 1] |= masked >> (64 - shift);
             }
         }
 
-        public static void SetUShortOfMaxLengthAtIndex(ref BitArray state, ushort value, int index, int length)
+        // Assumes destination bits in [dstBitIndex, dstBitIndex + bitCount) are already zeroed.
+        public static void CopyBits(ulong[] src, int srcWordOffset, int srcBitIndex, ulong[] dst, int dstWordOffset, int dstBitIndex, int bitCount)
         {
-            int len = Mathf.Min(index + length, state.Length, index + 16);
-            for(int i = index; i < len; i++)
+            if (((srcBitIndex | dstBitIndex | bitCount) & 63) == 0)
             {
-                state.Set(i, ((value >> (i-index)) & 1) == 1);
+                Array.Copy(src, srcWordOffset + (srcBitIndex >> 6), dst, dstWordOffset + (dstBitIndex >> 6), bitCount >> 6);
+                return;
+            }
+
+            int remaining = bitCount;
+            int sBit = srcBitIndex;
+            int dBit = dstBitIndex;
+            while (remaining > 0)
+            {
+                int chunk = remaining > 64 ? 64 : remaining;
+                ulong bits = ReadBits(src, srcWordOffset, sBit, chunk);
+                WriteBits(dst, dstWordOffset, dBit, chunk, bits);
+                sBit += chunk;
+                dBit += chunk;
+                remaining -= chunk;
             }
         }
-
-        public static void SetUIntOfMaxLengthAtIndex(ref BitArray state, uint value, int index, int length)
-        {
-            int len = Mathf.Min(index + length, state.Length, index + 32);
-            for (int i = index; i < len; i++)
-            {
-                state.Set(i, ((value >> (i - index)) & 1) == 1);
-            }
-        }
-
 	}
 }

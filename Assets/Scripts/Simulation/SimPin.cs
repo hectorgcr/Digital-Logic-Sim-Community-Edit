@@ -1,6 +1,4 @@
-using DLS.Description;
 using System;
-using System.Collections;
 using DLS.Description;
 
 namespace DLS.Simulation
@@ -64,12 +62,12 @@ namespace DLS.Simulation
 
 			if (numInputsReceivedThisFrame > 0)
 			{
-				set = State.HandleConflicts(source.State);
+				set = State.HandleConflicts(in source.State);
 			}
 			else
 			{
-				// First input source this frame, so accept it.
-				State = source.State;
+				// First input source this frame, so accept it without aliasing BigWords.
+				State.CopyFrom(in source.State);
 				set = true;
 			}
 
