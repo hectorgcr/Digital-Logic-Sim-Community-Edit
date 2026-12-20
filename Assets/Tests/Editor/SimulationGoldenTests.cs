@@ -1217,5 +1217,67 @@ namespace DLS.Tests.Editor
 			Assert.IsFalse(sim.TryGetSubChipFromID(999999).success);
 			Assert.AreEqual(latchCount * 2, sim.GetSubChipFromID(1).OutputPins[0].ConnectedTargetPins.Length);
 		}
+
+		[Test]
+		public void PinInstance_ConnectedWireCountTracking()
+		{
+			string nandName = ChipTypeHelper.GetName(ChipType.Nand);
+			var nandDesc = library.GetChipDescription(nandName);
+			DevChipInstance devChip = new();
+			devChip.SetSimChip(new SimChip());
+
+			SubChipInstance s1 = new(nandDesc, TestCircuitHelper.Sub(nandName, 1));
+			SubChipInstance s2 = new(nandDesc, TestCircuitHelper.Sub(nandName, 2));
+			devChip.AddNewSubChip(s1, true);
+			devChip.AddNewSubChip(s2, true);
+
+			void AssertCountsMatchWires()
+			{
+				foreach (IMoveable el in devChip.Elements)
+				{
+					if (el is not SubChipInstance sc) continue;
+					foreach (PinInstance p in sc.AllPins)
+					{
+						int actual = devChip.Wires.Count(w =>
+							PinAddress.Equals(w.SourcePin.Address, p.Address) ||
+							PinAddress.Equals(w.TargetPin.Address, p.Address));
+						Assert.AreEqual(actual, p.ConnectedWireCount, $"Pin {p.Address.PinOwnerID}:{p.Address.PinID}");
+						Assert.AreEqual(actual > 0, p.IsConnected);
+					}
+				}
+			}
+
+			AssertCountsMatchWires();
+
+			WireInstance w1 = new(
+				new WireInstance.ConnectionInfo { pin = s1.OutputPins[0] },
+				new WireInstance.ConnectionInfo { pin = s2.InputPins[0] },
+				new[] { Vector2.zero, Vector2.right }, 0);
+			WireInstance w2 = new(
+				new WireInstance.ConnectionInfo { pin = s1.OutputPins[0] },
+				new WireInstance.ConnectionInfo { pin = s2.InputPins[1] },
+				new[] { Vector2.zero, Vector2.up }, 1);
+			devChip.AddWire(w1, true);
+			devChip.AddWire(w2, true);
+			AssertCountsMatchWires();
+
+			// ReplaceWire keeps counts exact
+			WireInstance w1b = new(
+				new WireInstance.ConnectionInfo { pin = s1.OutputPins[0] },
+				new WireInstance.ConnectionInfo { pin = s2.InputPins[0] },
+				new[] { Vector2.zero, new Vector2(2, 0) }, 0);
+			devChip.ReplaceWire(0, w1b);
+			AssertCountsMatchWires();
+
+			// Cascading delete via DeleteSubChip
+			devChip.UndoController.RecordDeleteElements(new List<IMoveable> { s2 });
+			devChip.DeleteSubChip(s2);
+			Assert.AreEqual(0, s1.OutputPins[0].ConnectedWireCount);
+			AssertCountsMatchWires();
+
+			// Undo restores wires and counts
+			devChip.UndoController.TryUndo();
+			AssertCountsMatchWires();
+		}
 	}
 }

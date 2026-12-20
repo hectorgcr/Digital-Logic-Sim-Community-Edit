@@ -312,7 +312,7 @@ namespace DLS.Game
 					if (res.failed) throw new Exception("Failed to load wire in undo/redo action");
 
 					if (createFlags[i]) devChip.AddWire(res.loadedWire, false, i);
-					else devChip.Wires[i] = res.loadedWire;
+					else devChip.ReplaceWire(i, res.loadedWire);
 				}
 			}
 		}

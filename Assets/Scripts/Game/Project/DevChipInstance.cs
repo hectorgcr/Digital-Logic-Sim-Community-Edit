@@ -243,16 +243,39 @@ namespace DLS.Game
 			}
 		}
 
+		static void AdjustWirePinCounts(WireInstance wire, int delta)
+		{
+			if (wire == null) return;
+			if (wire.SourcePin != null)
+			{
+				Debug.Assert(wire.SourcePin.ConnectedWireCount + delta >= 0, "SourcePin ConnectedWireCount underflow");
+				wire.SourcePin.ConnectedWireCount = Math.Max(0, wire.SourcePin.ConnectedWireCount + delta);
+			}
+			if (wire.TargetPin != null)
+			{
+				Debug.Assert(wire.TargetPin.ConnectedWireCount + delta >= 0, "TargetPin ConnectedWireCount underflow");
+				wire.TargetPin.ConnectedWireCount = Math.Max(0, wire.TargetPin.ConnectedWireCount + delta);
+			}
+		}
+
 		public void AddWire(WireInstance wire, bool isLoading, int insertIndex = -1)
 		{
 			bool insert = insertIndex != -1;
 			if (insert) Wires.Insert(insertIndex, wire);
 			else Wires.Add(wire);
+			AdjustWirePinCounts(wire, +1);
 
 			if (!isLoading)
 			{
 				Simulator.AddConnection(SimChip, wire.SourcePin.Address, wire.TargetPin.Address);
 			}
+		}
+
+		public void ReplaceWire(int index, WireInstance newWire)
+		{
+			AdjustWirePinCounts(Wires[index], -1);
+			Wires[index] = newWire;
+			AdjustWirePinCounts(newWire, +1);
 		}
 
 		void AddElement(IMoveable element)
@@ -289,6 +312,7 @@ namespace DLS.Game
 		{
 			bool success = Wires.Remove(wireToDelete);
 			if (!success) return; // Wire already deleted
+			AdjustWirePinCounts(wireToDelete, -1);
 
 			// Remove from simulation
 			if (hasSimChip)

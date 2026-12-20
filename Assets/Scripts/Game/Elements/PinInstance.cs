@@ -26,6 +26,9 @@ namespace DLS.Game
 		public int face;
         public int ID;
 
+		public int ConnectedWireCount { get; internal set; }
+		public bool IsConnected => ConnectedWireCount > 0;
+
 		internal SimPin cachedSimPin;
 		internal SimChip cachedSimPinScope;
 
