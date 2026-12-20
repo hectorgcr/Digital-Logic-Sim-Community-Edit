@@ -756,8 +756,12 @@ namespace DLS.Simulation
 				}
 				case ChipType.RTC:
 				{
-					uint unixTime = (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-					chip.OutputPins[0].State.SetMedium(unixTime, 0);
+					if (cachedRtcFrame != simulationFrame)
+					{
+						cachedRtcFrame = simulationFrame;
+						cachedRtcUnixTime = (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+					}
+					chip.OutputPins[0].State.SetMedium(cachedRtcUnixTime, 0);
 					break;
 				}
 				case ChipType.Constant_8Bit:
@@ -1076,6 +1080,7 @@ namespace DLS.Simulation
 		public static void Reset()
 		{
 			simulationFrame = 0;
+			cachedRtcFrame = -1;
 			modificationQueue?.Clear();
 			stopwatch.Restart();
 			elapsedSecondsOld = 0;
