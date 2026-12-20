@@ -172,16 +172,15 @@ namespace Seb.Vis
 
         public static void WedgePolygon(Vector2 center, float radius, float angleStartDeg, float angleEndDeg, Color color, int PinFace, bool isSource)
         {
-            List<Vector2> points = new List<Vector2>();
-            // plot arc
-            for (int i = 0; i <= 48; i++)
-            {
-                float t = (float)i / 48;
-                float angleDeg = Mathf.Lerp(angleStartDeg, angleEndDeg, t);
-                float angleRad = angleDeg * Mathf.Deg2Rad;
-                Vector2 point = center + new Vector2(Mathf.Cos(angleRad), Mathf.Sin(angleRad)) * (radius*1.002f);
-                points.Add(point);
-            }
+            const int segments = 8;
+            float r = radius * 1.002f;
+            float startRad = angleStartDeg * Mathf.Deg2Rad;
+            float stepRad = (angleEndDeg - angleStartDeg) * (Mathf.Deg2Rad / segments);
+            float cosStep = Mathf.Cos(stepRad);
+            float sinStep = Mathf.Sin(stepRad);
+            float ca = Mathf.Cos(startRad);
+            float sa = Mathf.Sin(startRad);
+
             Vector2 dir = PinFace switch
             {
                 0 => Vector2.up,
@@ -190,14 +189,20 @@ namespace Seb.Vis
                 3 => Vector2.left,
                 _ => Vector2.left
             };
-			//shortens radius based on pin type to move point away from chip edge
+            // shortens radius based on pin type to move point away from chip edge
             float radshift = isSource ? 0.80f : 0.25f;
-			//adds the shifted "center" point
-            points.Add(center + dir * (radius * radshift));
+            Vector2 apex = center + dir * (radius * radshift);
+            Vector2 prev = new(center.x + ca * r, center.y + sa * r);
 
-            for (int i = 0; i < points.Count - 2; i++)
+            for (int i = 1; i <= segments; i++)
             {
-                Triangle(points[i], points[i + 1], points[points.Count - 1], color);
+                float nextCa = ca * cosStep - sa * sinStep;
+                float nextSa = sa * cosStep + ca * sinStep;
+                ca = nextCa;
+                sa = nextSa;
+                Vector2 curr = new(center.x + ca * r, center.y + sa * r);
+                Triangle(prev, curr, apex, color);
+                prev = curr;
             }
         }
         // ------ Composite Draw Functions ------

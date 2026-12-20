@@ -212,11 +212,24 @@ namespace Seb.Vis.Text.Rendering
 		public void Release()
 		{
 			ComputeHelper.Release(argsBuffer, instanceDataBuffer, bezierBuffer, metadataBuffer, textGroupBuffer);
+			argsBuffer = null;
+			instanceDataBuffer = null;
+			bezierBuffer = null;
+			metadataBuffer = null;
+			textGroupBuffer = null;
 
 			if (fontMat != null)
 			{
 				if (Application.isPlaying) Object.Destroy(fontMat);
 				else Object.DestroyImmediate(fontMat);
+				fontMat = null;
+			}
+
+			if (quadMesh != null)
+			{
+				if (Application.isPlaying) Object.Destroy(quadMesh);
+				else Object.DestroyImmediate(quadMesh);
+				quadMesh = null;
 			}
 		}
 

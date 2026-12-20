@@ -25,10 +25,21 @@ namespace DLS.Graphics
 		// State
 		static ChipInteractionController controller;
 		static bool canEditViewedChip;
+		static Bounds2D viewBounds;
+		static Bounds2D labelViewBounds;
 
 		public static void DrawActiveScene()
 		{
 			WorldDrawer.DrawGridIfActive(ActiveTheme.GridCol);
+
+			Camera cam = InputHelper.WorldCam;
+			float halfH = cam.orthographicSize;
+			float halfW = halfH * cam.aspect;
+			Vector2 camCentre = cam.transform.position;
+			const float cullPad = 1.0f;
+			const float labelCullPad = 6.0f;
+			viewBounds = Bounds2D.CreateFromCentreAndSize(camCentre, new Vector2((halfW + cullPad) * 2f, (halfH + cullPad) * 2f));
+			labelViewBounds = Bounds2D.CreateFromCentreAndSize(camCentre, new Vector2((halfW + labelCullPad) * 2f, (halfH + labelCullPad) * 2f));
 
 			controller = Project.ActiveProject.controller;
 			canEditViewedChip = Project.ActiveProject.CanEditViewedChip;
@@ -59,26 +70,54 @@ namespace DLS.Graphics
 			}
 		}
 
+		static bool WireOverlapsView(WireInstance wire)
+		{
+			int count = wire.WirePointCount;
+			if (count == 0) return false;
+			Vector2 p0 = wire.GetWirePoint(0);
+			float minX = p0.x, maxX = p0.x, minY = p0.y, maxY = p0.y;
+			for (int i = 1; i < count; i++)
+			{
+				Vector2 p = wire.GetWirePoint(i);
+				if (p.x < minX) minX = p.x;
+				else if (p.x > maxX) maxX = p.x;
+				if (p.y < minY) minY = p.y;
+				else if (p.y > maxY) maxY = p.y;
+			}
+			const float wirePad = WireHighlightedThickness + 0.1f;
+			return minX - wirePad <= viewBounds.Max.x && maxX + wirePad >= viewBounds.Min.x
+				&& minY - wirePad <= viewBounds.Max.y && maxY + wirePad >= viewBounds.Min.y;
+		}
+
 		static void DrawWires()
 		{
 			DevChipInstance chip = controller.ActiveDevChip;
 
-			// Create list of wires sorted by draw order
+			// Create list of visible wires sorted by draw order
 			orderedWires.Clear();
-			orderedWires.AddRange(chip.Wires);
+			List<WireInstance> wires = chip.Wires;
+			for (int i = 0; i < wires.Count; i++)
+			{
+				WireInstance wire = wires[i];
+				if (wire == controller.wireToEdit || WireOverlapsView(wire))
+				{
+					orderedWires.Add(wire);
+				}
+			}
 			if (controller.WireToPlace != null) orderedWires.Add(controller.WireToPlace);
 
-			foreach (WireInstance wire in orderedWires)
+			for (int i = 0; i < orderedWires.Count; i++)
 			{
+				WireInstance wire = orderedWires[i];
 				wire.drawOrder = WireDrawOrder(wire);
 			}
 
 			orderedWires.Sort(WireComparison);
 
 			// Draw
-			foreach (WireInstance wire in orderedWires)
+			for (int i = 0; i < orderedWires.Count; i++)
 			{
-				DrawWire(wire);
+				DrawWire(orderedWires[i]);
 			}
 
 			foreach (WireInstance wire in controller.DuplicatedWires)
@@ -96,8 +135,11 @@ namespace DLS.Graphics
 			bool drawAllDevPinNames = Project.ActiveProject.AlwaysDrawDevPinNames;
 			bool drawAllSubchipPinNames = Project.ActiveProject.AlwaysDrawSubChipPinNames;
 
-			foreach (IMoveable element in chip.Elements)
+			for (int i = 0; i < chip.Elements.Count; i++)
 			{
+				IMoveable element = chip.Elements[i];
+				if (!labelViewBounds.Overlaps(element.BoundingBox)) continue;
+
 				if (element is DevPinInstance devPin)
 				{
 					if (drawAllDevPinNames) DrawPinLabel(devPin.Pin);
@@ -107,9 +149,10 @@ namespace DLS.Graphics
 				{
 					if (drawAllSubchipPinNames)
 					{
-						foreach (PinInstance subChipPin in subchip.AllPins)
+						PinInstance[] allPins = subchip.AllPins;
+						for (int p = 0; p < allPins.Length; p++)
 						{
-							DrawPinLabel(subChipPin);
+							DrawPinLabel(allPins[p]);
 						}
 					}
 
@@ -139,9 +182,10 @@ namespace DLS.Graphics
 			List<IMoveable> elements = drawSelectedOnly ? controller.SelectedElements : chip.Elements;
 			bool allValidPlacement = true;
 
-			foreach (IMoveable element in elements)
+			for (int i = 0; i < elements.Count; i++)
 			{
-				if (element.IsSelected == drawSelectedOnly)
+				IMoveable element = elements[i];
+				if (element.IsSelected == drawSelectedOnly && viewBounds.Overlaps(element.BoundingBox))
 				{
 					switch (element)
 					{
@@ -149,10 +193,8 @@ namespace DLS.Graphics
 							DrawDevPin(pin);
 							break;
 						case SubChipInstance subchip:
-						{
 							DrawSubChip(subchip);
 							break;
-						}
 					}
 				}
 
@@ -162,30 +204,40 @@ namespace DLS.Graphics
 			// -- Draw selection boxes and subchip displays -- (start new layer to draw above chip names)
 			Draw.StartLayer(Vector2.zero, 1, false);
 
-			foreach (IMoveable element in elements)
+			for (int i = 0; i < elements.Count; i++)
 			{
-				if (element.IsSelected == drawSelectedOnly)
+				IMoveable element = elements[i];
+				if (element.IsSelected != drawSelectedOnly || !viewBounds.Overlaps(element.BoundingBox))
+					continue;
+
+				// Draw displays only for subchips that actually have displays
+				if (element is SubChipInstance subchip && subchip.Displays.Count > 0)
 				{
-					// Draw displays
-					if (element is SubChipInstance subchip)
+					SimChip sim;
+					if (ReferenceEquals(subchip.cachedSimChipScope, chip.SimChip))
 					{
-						// Get sim representation of this subchip (note: if the subchip has not yet been placed, this will be null)
-						SimChip sim = chip.SimChip.TryGetSubChipFromID(subchip.ID).chip;
-						DrawSubchipDisplays(subchip, sim);
+						sim = subchip.cachedSimChip;
+					}
+					else
+					{
+						sim = chip.SimChip.TryGetSubChipFromID(subchip.ID).chip;
+						subchip.cachedSimChip = sim;
+						subchip.cachedSimChipScope = chip.SimChip;
+					}
+					DrawSubchipDisplays(subchip, sim);
+				}
+
+				if (element.IsSelected)
+				{
+					Color boxCol = ActiveTheme.SelectionBoxCol;
+					if (controller.IsMovingSelection)
+					{
+						if (!element.IsValidMovePos) boxCol = ActiveTheme.SelectionBoxInvalidCol;
+						else if (!allValidPlacement) boxCol = ActiveTheme.SelectionBoxOtherIsInvaldCol;
+						else boxCol = ActiveTheme.SelectionBoxMovingCol;
 					}
 
-					if (element.IsSelected)
-					{
-						Color boxCol = ActiveTheme.SelectionBoxCol;
-						if (controller.IsMovingSelection)
-						{
-							if (!element.IsValidMovePos) boxCol = ActiveTheme.SelectionBoxInvalidCol;
-							else if (!allValidPlacement) boxCol = ActiveTheme.SelectionBoxOtherIsInvaldCol;
-							else boxCol = ActiveTheme.SelectionBoxMovingCol;
-						}
-
-						Draw.Quad(element.SelectionBoundingBox.Centre, element.SelectionBoundingBox.Size, boxCol);
-					}
+					Draw.Quad(element.SelectionBoundingBox.Centre, element.SelectionBoundingBox.Size, boxCol);
 				}
 			}
 		}
@@ -330,11 +382,23 @@ namespace DLS.Graphics
 			if (isKeyChip || desc.NameLocation != NameDisplayLocation.Hidden)
 			{
 				// Display on single line if name fits comfortably, otherwise use 'formatted' version (split across multiple lines)
-				string displayName = isKeyChip ? InputHelper.UintToKeyName(subchip.InternalData[0]) : subchip.MultiLineName;
-				string nameToCheckFit = isKeyChip ? InputHelper.UintToKeyName(subchip.InternalData[0]) : subchip.Description.Name;
-				if (Draw.CalculateTextBoundsSize(nameToCheckFit, FontSizeChipName, FontBold).x < subchip.Size.x - PinRadius * 2.5f)
+				string displayName;
+				if (isKeyChip)
 				{
-					displayName = nameToCheckFit;
+					string keyName = InputHelper.UintToKeyName(subchip.InternalData[0]);
+					displayName = keyName;
+				}
+				else
+				{
+					if (subchip.cachedDisplayNameWidth != subchip.Size.x)
+					{
+						string rawName = subchip.Description.Name;
+						subchip.cachedDisplayName = Draw.CalculateTextBoundsSize(rawName, FontSizeChipName, FontBold).x < subchip.Size.x - PinRadius * 2.5f
+							? rawName
+							: subchip.MultiLineName;
+						subchip.cachedDisplayNameWidth = subchip.Size.x;
+					}
+					displayName = subchip.cachedDisplayName;
 				}
 
 				bool nameCentre = desc.NameLocation == NameDisplayLocation.Centre || isKeyChip;
@@ -1086,7 +1150,10 @@ namespace DLS.Graphics
 			const float sqrDstThreshold = highlightDstThreshold * highlightDstThreshold;
 			bool canInteract = controller.CanInteractWithWire(wire);
 
-			WireLayoutHelper.CreateMultiBitWireLayout(wire.BitWires, wire, WireThickness);
+			if (wire.NeedsMultiBitLayoutRebuild(WireThickness))
+			{
+				WireLayoutHelper.CreateMultiBitWireLayout(wire.BitWires, wire, WireThickness);
+			}
 
 			int length = wire.BitWires.Length;
 			// Draw

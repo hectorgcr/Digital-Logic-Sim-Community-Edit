@@ -1279,5 +1279,48 @@ namespace DLS.Tests.Editor
 			devChip.UndoController.TryUndo();
 			AssertCountsMatchWires();
 		}
+
+		[Test]
+		public void ClickableDisplaysInit_AndWireLayoutCache()
+		{
+			string toggleName = ChipTypeHelper.GetName(ChipType.Toggle);
+			string buttonName = ChipTypeHelper.GetName(ChipType.Button);
+			string touchName = ChipTypeHelper.GetName(ChipType.DisplayRGBTouch);
+			string touch8Name = ChipTypeHelper.GetName(ChipType.DisplayRGBTouch8BitColor);
+
+			var toggleOn = TestCircuitHelper.MakeCustomChip("T_TOGGLE_ON", null,
+				new[] { TestCircuitHelper.Pin("O", 2, 1) },
+				new[] { TestCircuitHelper.Sub(toggleName, 10, new uint[] { 1 }) },
+				new[] { TestCircuitHelper.Wire(10, library.GetChipDescription(toggleName).OutputPins[0].ID, 2, 0) });
+			var simToggle = TestCircuitHelper.BuildAndSettle(toggleOn, library);
+			Assert.AreEqual("1:0", TestCircuitHelper.SnapshotOutputs(simToggle), "Toggle ON must drive HIGH without being rendered");
+
+			var btnDesc = library.GetChipDescription(buttonName);
+			var btnTop = TestCircuitHelper.MakeCustomChip("T_BTN", null,
+				new[] { TestCircuitHelper.Pin("O", 2, 1) },
+				new[] { TestCircuitHelper.Sub(buttonName, 10, new uint[] { 0 }) },
+				new[] { TestCircuitHelper.Wire(10, btnDesc.OutputPins[0].ID, 2, 0) });
+			var simBtn = TestCircuitHelper.BuildAndSettle(btnTop, library);
+			Assert.AreEqual("0:0", TestCircuitHelper.SnapshotOutputs(simBtn), "Button must drive LOW without being rendered");
+
+			var touchSim = Simulator.BuildSimChip(library.GetChipDescription(touchName), library);
+			Assert.AreEqual(0u, touchSim.OutputPins[3].State.GetShort());
+			Assert.AreEqual(0u, touchSim.OutputPins[4].State.GetShort());
+			var touch8Sim = Simulator.BuildSimChip(library.GetChipDescription(touch8Name), library);
+			Assert.AreEqual(0u, touch8Sim.OutputPins[3].State.GetShort());
+			Assert.AreEqual(0u, touch8Sim.OutputPins[4].State.GetShort());
+
+			// WireInstance layout dirty check
+			DevPinInstance src = new(TestCircuitHelper.Pin("IN", 1, 8), true);
+			DevPinInstance dst = new(TestCircuitHelper.Pin("OUT", 2, 8), false);
+			WireInstance wire = new(
+				new WireInstance.ConnectionInfo { pin = src.Pin },
+				new WireInstance.ConnectionInfo { pin = dst.Pin },
+				new[] { Vector2.zero, Vector2.right }, 0);
+			Assert.IsTrue(wire.NeedsMultiBitLayoutRebuild(0.03f));
+			DLS.Graphics.WireLayoutHelper.CreateMultiBitWireLayout(wire.BitWires, wire, 0.03f);
+			Assert.IsFalse(wire.NeedsMultiBitLayoutRebuild(0.03f));
+			Assert.IsTrue(wire.NeedsMultiBitLayoutRebuild(0.05f));
+		}
 	}
 }

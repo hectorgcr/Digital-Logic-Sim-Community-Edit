@@ -104,32 +104,37 @@ namespace Seb.Vis.Internal
 			argsBuf.SetData(allArgs);
 		}
 
+		static readonly int cachedStride = Marshal.SizeOf(typeof(T));
+
 		static void CreateEmptyArgsBuffer(ref ComputeBuffer argsBuffer, int numInstances)
 		{
 			const int stride = sizeof(uint);
 			const int numArgsPerInstance = 5;
 			int argCount = numInstances * numArgsPerInstance;
 
-			bool createNewBuffer = argsBuffer == null || !argsBuffer.IsValid() || argsBuffer.count != argCount || argsBuffer.stride != stride;
+			bool createNewBuffer = argsBuffer == null || !argsBuffer.IsValid() || argsBuffer.count < argCount || argsBuffer.stride != stride;
 			if (createNewBuffer)
 			{
+				int capacity = argsBuffer != null ? System.Math.Max(argCount, argsBuffer.count * 2) : argCount;
 				if (argsBuffer != null)
 				{
 					argsBuffer.Release();
 				}
 
-				argsBuffer = new ComputeBuffer(argCount, stride, ComputeBufferType.IndirectArguments);
+				argsBuffer = new ComputeBuffer(capacity, stride, ComputeBufferType.IndirectArguments);
 			}
 		}
 
 		static void CreateStructuredBuffer(ref ComputeBuffer buffer, List<T> data)
 		{
+			if (data.Count == 0) return;
 			int stride = GetStride();
-			bool createNewBuffer = buffer == null || !buffer.IsValid() || buffer.count != data.Count || buffer.stride != stride;
+			bool createNewBuffer = buffer == null || !buffer.IsValid() || buffer.count < data.Count || buffer.stride != stride;
 			if (createNewBuffer)
 			{
+				int capacity = buffer != null ? System.Math.Max(data.Count, buffer.count * 2) : System.Math.Max(data.Count, 64);
 				ReleaseBuffer(buffer);
-				buffer = new ComputeBuffer(data.Count, stride);
+				buffer = new ComputeBuffer(capacity, stride);
 			}
 
 			buffer.SetData(data);
@@ -140,7 +145,7 @@ namespace Seb.Vis.Internal
 			if (buffer != null) buffer.Release();
 		}
 
-		static int GetStride() => Marshal.SizeOf(typeof(T));
+		static int GetStride() => cachedStride;
 
 		public class DrawMaterial
 		{

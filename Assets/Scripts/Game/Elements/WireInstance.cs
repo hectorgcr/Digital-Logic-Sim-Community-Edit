@@ -36,6 +36,46 @@ namespace DLS.Game
 		public ConnectionInfo SourceConnectionInfo;
 		public ConnectionInfo TargetConnectionInfo;
 
+		Vector2[] cachedLayoutControlPoints;
+		float cachedLayoutThickness = -1f;
+
+		public bool NeedsMultiBitLayoutRebuild(float thickness)
+		{
+			int count = WirePointCount;
+			bool needsRebuild = cachedLayoutControlPoints == null
+				|| cachedLayoutControlPoints.Length != count
+				|| cachedLayoutThickness != thickness
+				|| BitWires[0].Points == null
+				|| BitWires[0].Points.Length != count;
+
+			if (!needsRebuild)
+			{
+				for (int i = 0; i < count; i++)
+				{
+					if (cachedLayoutControlPoints[i] != GetWirePoint(i))
+					{
+						needsRebuild = true;
+						break;
+					}
+				}
+			}
+
+			if (needsRebuild)
+			{
+				if (cachedLayoutControlPoints == null || cachedLayoutControlPoints.Length != count)
+				{
+					cachedLayoutControlPoints = new Vector2[count];
+				}
+				for (int i = 0; i < count; i++)
+				{
+					cachedLayoutControlPoints[i] = GetWirePoint(i);
+				}
+				cachedLayoutThickness = thickness;
+			}
+
+			return needsRebuild;
+		}
+
 		// Create wire from saved info
 		public WireInstance(ConnectionInfo sourceConnection, ConnectionInfo targetConnection, Vector2[] points, int spawnOrder)
 		{

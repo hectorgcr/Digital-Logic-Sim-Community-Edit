@@ -35,6 +35,8 @@ namespace DLS.Game
 		public bool HasCustomLayout;
 		internal SimChip cachedSimChip;
 		internal SimChip cachedSimChipScope;
+		internal string cachedDisplayName;
+		internal float cachedDisplayNameWidth = -1f;
 
 		public SubChipInstance(ChipDescription description, SubChipDescription subChipDesc)
 		{

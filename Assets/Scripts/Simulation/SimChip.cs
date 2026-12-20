@@ -223,6 +223,22 @@ namespace DLS.Simulation
 				InternalState = new uint[internalState.Length];
 				UpdateInternalState(internalState);
 			}
+
+			// Ensure clickable displays drive a valid initial output even before they are rendered on screen.
+			if (ChipType == ChipType.Toggle && OutputPins.Length > 0)
+			{
+				bool on = InternalState.Length > 0 && (InternalState[0] & 1u) == 1u;
+				OutputPins[0].State.SmallSet(on ? Constants.LOGIC_HIGH : Constants.LOGIC_LOW);
+			}
+			else if (ChipType == ChipType.Button && OutputPins.Length > 0)
+			{
+				OutputPins[0].State.SmallSet(Constants.LOGIC_LOW);
+			}
+			else if ((ChipType == ChipType.DisplayRGBTouch || ChipType == ChipType.DisplayRGBTouch8BitColor) && OutputPins.Length >= 5)
+			{
+				OutputPins[3].State.SetShort(0);
+				OutputPins[4].State.SmallSet(Constants.LOGIC_LOW);
+			}
 		}
 
 		public bool CanCache()
