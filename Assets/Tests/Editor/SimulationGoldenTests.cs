@@ -1867,5 +1867,349 @@ namespace DLS.Tests.Editor
 			allocAfter = GC.GetAllocatedBytesForCurrentThread();
 			Assert.AreEqual(0L, allocAfter - allocBefore, "CompiledSim 256-bit steady-state must allocate 0 bytes");
 		}
+
+		void AssertEventDrivenMatchesFullStep(string label, ChipDescription desc, int ticks, Action<int, CompiledSim, CompiledSim> setInputs, bool useLutCollapse = false, int stepsPerClock = 1, bool checkDeterministic = true, bool checkAudio = false)
+		{
+			Simulator.Reset();
+			Simulator.stepsPerClockTransition = stepsPerClock;
+			Simulator.useCaching = true;
+			SimChip.ClearCombinationalCaches();
+
+			CompiledSim full = CompiledSim.Compile(desc, library, useLutCollapse: useLutCollapse);
+			full.UseEventDriven = false;
+			full.ZeroAllRamChips();
+
+			CompiledSim ev = CompiledSim.Compile(desc, library, useLutCollapse: useLutCollapse);
+			ev.UseEventDriven = true;
+			ev.ZeroAllRamChips();
+
+			SimAudio fullAudio = new();
+			SimAudio evAudio = new();
+
+			for (int t = 0; t < ticks; t++)
+			{
+				setInputs?.Invoke(t, full, ev);
+				fullAudio.InitFrame();
+				evAudio.InitFrame();
+				full.Step(fullAudio);
+				ev.Step(evAudio);
+
+				if (checkDeterministic)
+				{
+					string exp = SnapshotCompiledOutputs(full);
+					string act = SnapshotCompiledOutputs(ev);
+					Assert.AreEqual(exp, act, $"{label} event-driven mismatch at tick {t}");
+				}
+				else
+				{
+					for (int o = 0; o < full.RootOutputWidths.Length; o++)
+					{
+						int w = full.RootOutputWidths[o];
+						if (w <= 32)
+						{
+							ev.GetRootOutput(o, out _, out uint evTri);
+							Assert.AreEqual(0u, evTri, $"{label} conflict output must remain driven at tick {t} out {o}");
+						}
+						else
+						{
+							for (int b = 0; b < w; b++)
+								Assert.AreNotEqual(PinStateValue.LOGIC_DISCONNECTED, ev.GetRootOutputTristatedBit(o, b), $"{label} wide conflict output bit {b} must remain driven at tick {t}");
+						}
+					}
+				}
+
+				if (checkAudio)
+				{
+					fullAudio.NotifyAllNotesRegistered(1.0);
+					evAudio.NotifyAllNotesRegistered(1.0);
+					for (int i = 0; i < SimAudio.freqCount; i++)
+						Assert.AreEqual(fullAudio.targetAmplitudesPerFreq[i], evAudio.targetAmplitudesPerFreq[i], $"{label} audio freq {i} mismatch at tick {t}");
+				}
+			}
+		}
+
+		[Test]
+		public void CompiledSim_EventDriven_MatchesFullStep_Fuzz500()
+		{
+			string nandName = ChipTypeHelper.GetName(ChipType.Nand);
+			string pulseName = ChipTypeHelper.GetName(ChipType.Pulse);
+			string clkName = ChipTypeHelper.GetName(ChipType.Clock);
+			string buzName = ChipTypeHelper.GetName(ChipType.Buzzer);
+			string btnName = ChipTypeHelper.GetName(ChipType.Button);
+			string togName = ChipTypeHelper.GetName(ChipType.Toggle);
+			string rgbName = ChipTypeHelper.GetName(ChipType.DisplayRGB);
+			string eepName = ChipTypeHelper.GetName(ChipType.EEPROM_256x16);
+
+			// 1. 1-gate NAND feedback oscillator (N0.in0 = N0.out, N0.in1 = EN)
+			var nand1 = TestCircuitHelper.MakeCustomChip("EV_NAND_FB",
+				new[] { TestCircuitHelper.Pin("EN", 1, 1) },
+				new[] { TestCircuitHelper.Pin("O", 2, 1) },
+				new[] { TestCircuitHelper.Sub(nandName, 10) },
+				new[]
+				{
+					TestCircuitHelper.Wire(10, 2, 10, 0),
+					TestCircuitHelper.Wire(1, 0, 10, 1),
+					TestCircuitHelper.Wire(10, 2, 2, 0),
+				});
+			AssertEventDrivenMatchesFullStep("1-gate NAND feedback", nand1, 500, (t, f, e) =>
+			{
+				uint en = (uint)(t < 200 || t >= 300 ? 1 : 0);
+				f.SetRootInput(0, en); e.SetRootInput(0, en);
+			});
+
+			// 2. 3-gate NOT ring oscillator (using NANDs with tied inputs)
+			var ring3 = TestCircuitHelper.MakeCustomChip("EV_RING3",
+				null,
+				new[] { TestCircuitHelper.Pin("O0", 1, 1), TestCircuitHelper.Pin("O1", 2, 1), TestCircuitHelper.Pin("O2", 3, 1) },
+				new[] { TestCircuitHelper.Sub(nandName, 10), TestCircuitHelper.Sub(nandName, 11), TestCircuitHelper.Sub(nandName, 12) },
+				new[]
+				{
+					TestCircuitHelper.Wire(12, 2, 10, 0), TestCircuitHelper.Wire(12, 2, 10, 1),
+					TestCircuitHelper.Wire(10, 2, 11, 0), TestCircuitHelper.Wire(10, 2, 11, 1),
+					TestCircuitHelper.Wire(11, 2, 12, 0), TestCircuitHelper.Wire(11, 2, 12, 1),
+					TestCircuitHelper.Wire(10, 2, 1, 0), TestCircuitHelper.Wire(11, 2, 2, 0), TestCircuitHelper.Wire(12, 2, 3, 0),
+				});
+			AssertEventDrivenMatchesFullStep("3-gate ring osc", ring3, 500, null);
+
+			// 3. SR Latch (active-low NAND pair: set, hold, reset, hold)
+			var srLatch = TestCircuitHelper.MakeCustomChip("EV_SR",
+				new[] { TestCircuitHelper.Pin("SB", 1, 1), TestCircuitHelper.Pin("RB", 2, 1) },
+				new[] { TestCircuitHelper.Pin("Q", 3, 1), TestCircuitHelper.Pin("QB", 4, 1) },
+				new[] { TestCircuitHelper.Sub(nandName, 10), TestCircuitHelper.Sub(nandName, 11) },
+				new[]
+				{
+					TestCircuitHelper.Wire(1, 0, 10, 0),
+					TestCircuitHelper.Wire(11, 2, 10, 1),
+					TestCircuitHelper.Wire(10, 2, 11, 0),
+					TestCircuitHelper.Wire(2, 0, 11, 1),
+					TestCircuitHelper.Wire(10, 2, 3, 0),
+					TestCircuitHelper.Wire(11, 2, 4, 0),
+				});
+			AssertEventDrivenMatchesFullStep("SR latch", srLatch, 500, (t, f, e) =>
+			{
+				int phase = (t / 25) % 4;
+				uint sb = phase == 0 ? 0u : 1u;
+				uint rb = phase == 2 ? 0u : 1u;
+				f.SetRootInput(0, sb); e.SetRootInput(0, sb);
+				f.SetRootInput(1, rb); e.SetRootInput(1, rb);
+			});
+
+			// 4. RAM-sync & RAM-256x8 (async) uncollapsed over 500 ticks
+			AssertEventDrivenMatchesFullStep("RAM-sync", library.GetChipDescription("RAM-sync"), 500, (t, f, e) =>
+			{
+				uint store = (uint)((t / 10) & 1);
+				uint clk = (uint)(t & 1);
+				uint addr = (uint)((t / 20) % 16);
+				uint data = (uint)((t * 37 + 11) & 0xFF);
+				f.SetRootInput(0, store); e.SetRootInput(0, store);
+				f.SetRootInput(1, clk);   e.SetRootInput(1, clk);
+				f.SetRootInput(2, addr);  e.SetRootInput(2, addr);
+				f.SetRootInput(3, data);  e.SetRootInput(3, data);
+			});
+
+			AssertEventDrivenMatchesFullStep("RAM-256x8 (async)", library.GetChipDescription("RAM-256×8 (async)"), 500, (t, f, e) =>
+			{
+				uint store = (uint)(t % 5 == 0 ? 1 : 0);
+				uint addr = (uint)((t / 3) % 16);
+				uint data = (uint)((t * 53 + 7) & 0xFF);
+				f.SetRootInput(0, store); e.SetRootInput(0, store);
+				f.SetRootInput(1, addr);  e.SetRootInput(1, addr);
+				f.SetRootInput(2, data);  e.SetRootInput(2, data);
+			});
+
+			// 5. Pulse durations 1, 5, 50
+			var pulseDesc = library.GetChipDescription(pulseName);
+			foreach (uint dur in new uint[] { 1, 5, 50 })
+			{
+				var pulseTop = TestCircuitHelper.MakeCustomChip($"EV_PULSE_{dur}",
+					new[] { TestCircuitHelper.Pin("I", 1, 1) },
+					new[] { TestCircuitHelper.Pin("O", 2, 1) },
+					new[] { TestCircuitHelper.Sub(pulseName, 10, new uint[] { dur, 0, 0 }) },
+					new[] { TestCircuitHelper.Wire(1, 0, 10, pulseDesc.InputPins[0].ID), TestCircuitHelper.Wire(10, pulseDesc.OutputPins[0].ID, 2, 0) });
+				AssertEventDrivenMatchesFullStep($"Pulse dur={dur}", pulseTop, 500, (t, f, e) =>
+				{
+					uint v = (uint)((t == 5 || t == 6 || t == 120 || t == 300 || (t >= 350 && t < 420)) ? 1 : 0);
+					uint tri = (uint)(t >= 450 && t < 470 ? 1 : 0);
+					f.SetRootInput(0, v & ~tri, tri);
+					e.SetRootInput(0, v & ~tri, tri);
+				});
+			}
+
+			// 6. Clock stepsPerClockTransition 1, 10, 250
+			var clkDesc = library.GetChipDescription(clkName);
+			var clkTop = TestCircuitHelper.MakeCustomChip("EV_CLK", null,
+				new[] { TestCircuitHelper.Pin("O", 2, 1) },
+				new[] { TestCircuitHelper.Sub(clkName, 10) },
+				new[] { TestCircuitHelper.Wire(10, clkDesc.OutputPins[0].ID, 2, 0) });
+			foreach (int spc in new[] { 1, 10, 250 })
+			{
+				AssertEventDrivenMatchesFullStep($"Clock spc={spc}", clkTop, 500, null, stepsPerClock: spc);
+			}
+
+			// 7. Buzzer (volume 0 vs non-zero)
+			var buzDesc = library.GetChipDescription(buzName);
+			var buzTop = TestCircuitHelper.MakeCustomChip("EV_BUZ",
+				new[] { TestCircuitHelper.Pin("F", 1, 8), TestCircuitHelper.Pin("V", 2, 4) },
+				Array.Empty<PinDescription>(),
+				new[] { TestCircuitHelper.Sub(buzName, 10) },
+				new[]
+				{
+					TestCircuitHelper.Wire(1, 0, 10, buzDesc.InputPins[0].ID),
+					TestCircuitHelper.Wire(2, 0, 10, buzDesc.InputPins[1].ID),
+				});
+			AssertEventDrivenMatchesFullStep("Buzzer", buzTop, 500, (t, f, e) =>
+			{
+				uint freq = (uint)((t / 20) & 0x3F);
+				uint vol = (uint)((t / 50) % 2 == 0 ? 0 : 7);
+				f.SetRootInput(0, freq); e.SetRootInput(0, freq);
+				f.SetRootInput(1, vol);  e.SetRootInput(1, vol);
+			}, checkDeterministic: true, checkAudio: true);
+
+			// Verify Buzzer keeps registering while vol > 0 and goes quiet when vol == 0
+			{
+				CompiledSim buzEv = CompiledSim.Compile(buzTop, library, useLutCollapse: false);
+				buzEv.UseEventDriven = true;
+				SimAudio audio = new();
+				buzEv.SetRootInput(0, 12);
+				buzEv.SetRootInput(1, 5);
+				for (int t = 0; t < 5; t++) { audio.InitFrame(); buzEv.Step(audio); audio.NotifyAllNotesRegistered(1.0); }
+				Assert.Greater(audio.targetAmplitudesPerFreq[12], 0.0, "Active buzzer must register note every tick in event-driven mode");
+				buzEv.SetRootInput(1, 0);
+				for (int t = 0; t < 3; t++) { audio.InitFrame(); buzEv.Step(audio); audio.NotifyAllNotesRegistered(1.0); }
+				Assert.AreEqual(0.0, audio.targetAmplitudesPerFreq[12], "Muted buzzer must stop registering notes");
+			}
+
+			// 8. Button & Toggle via SetButtonState / SetToggleState
+			var btnDesc = library.GetChipDescription(btnName);
+			var togDesc = library.GetChipDescription(togName);
+			var uiTop = TestCircuitHelper.MakeCustomChip("EV_UI", null,
+				new[] { TestCircuitHelper.Pin("B", 1, 1), TestCircuitHelper.Pin("T", 2, 1) },
+				new[] { TestCircuitHelper.Sub(btnName, 10), TestCircuitHelper.Sub(togName, 11, new uint[] { 1 }) },
+				new[]
+				{
+					TestCircuitHelper.Wire(10, btnDesc.OutputPins[0].ID, 1, 0),
+					TestCircuitHelper.Wire(11, togDesc.OutputPins[0].ID, 2, 0),
+				});
+			AssertEventDrivenMatchesFullStep("Button+Toggle", uiTop, 500, (t, f, e) =>
+			{
+				if (t % 37 == 0)
+				{
+					bool b = ((t / 37) & 1) == 1;
+					f.SetButtonState(f.TopLevelStatefulChipMap[10], b);
+					e.SetButtonState(e.TopLevelStatefulChipMap[10], b);
+				}
+				if (t % 53 == 0)
+				{
+					bool tg = ((t / 53) & 1) == 0;
+					f.SetToggleState(f.TopLevelStatefulChipMap[11], tg);
+					e.SetToggleState(e.TopLevelStatefulChipMap[11], tg);
+				}
+			});
+
+			// 9. DisplayRGB
+			var rgbDesc = library.GetChipDescription(rgbName);
+			AssertEventDrivenMatchesFullStep("DisplayRGB", TestCircuitHelper.MakeCustomChip("EV_RGB",
+				rgbDesc.InputPins.Select((p, i) => TestCircuitHelper.Pin($"I{i}", 1 + i, p.BitCount.BitCount)).ToArray(),
+				rgbDesc.OutputPins.Select((p, i) => TestCircuitHelper.Pin($"O{i}", 20 + i, p.BitCount.BitCount)).ToArray(),
+				new[] { TestCircuitHelper.Sub(rgbName, 10) },
+				rgbDesc.InputPins.Select((p, i) => TestCircuitHelper.Wire(1 + i, 0, 10, p.ID))
+					.Concat(rgbDesc.OutputPins.Select((p, i) => TestCircuitHelper.Wire(10, p.ID, 20 + i, 0))).ToArray()),
+				500, (t, f, e) =>
+				{
+					uint[] vals = { (uint)((t / 2) % 16), (uint)((t * 3) & 0xF), (uint)((t * 5) & 0xF), (uint)((t * 7) & 0xF), (uint)(t % 100 == 0 ? 1 : 0), (uint)((t % 3) != 0 ? 1 : 0), (uint)(t % 8 == 4 ? 1 : 0), (uint)(t & 1) };
+					for (int i = 0; i < vals.Length; i++) { f.SetRootInput(i, vals[i]); e.SetRootInput(i, vals[i]); }
+				});
+
+			// 10. EEPROM 256x16
+			var eepDesc = library.GetChipDescription(eepName);
+			AssertEventDrivenMatchesFullStep("EEPROM_256x16", TestCircuitHelper.MakeCustomChip("EV_EEP",
+				new[] { TestCircuitHelper.Pin("A", 1, 8), TestCircuitHelper.Pin("DHI", 2, 8), TestCircuitHelper.Pin("DLO", 3, 8), TestCircuitHelper.Pin("W", 4, 1), TestCircuitHelper.Pin("C", 5, 1) },
+				new[] { TestCircuitHelper.Pin("HI", 6, 8), TestCircuitHelper.Pin("LO", 7, 8) },
+				new[] { TestCircuitHelper.Sub(eepName, 10, new uint[257]) },
+				new[]
+				{
+					TestCircuitHelper.Wire(1, 0, 10, eepDesc.InputPins[0].ID),
+					TestCircuitHelper.Wire(2, 0, 10, eepDesc.InputPins[1].ID),
+					TestCircuitHelper.Wire(3, 0, 10, eepDesc.InputPins[2].ID),
+					TestCircuitHelper.Wire(4, 0, 10, eepDesc.InputPins[3].ID),
+					TestCircuitHelper.Wire(5, 0, 10, eepDesc.InputPins[4].ID),
+					TestCircuitHelper.Wire(10, eepDesc.OutputPins[0].ID, 6, 0),
+					TestCircuitHelper.Wire(10, eepDesc.OutputPins[1].ID, 7, 0),
+				}),
+				500, (t, f, e) =>
+				{
+					uint a = (uint)((t / 2) % 32), hi = (uint)((t * 11) & 0xFF), lo = (uint)((t * 23) & 0xFF), w = (uint)(t < 200 ? 1 : 0), clk = (uint)(t & 1);
+					f.SetRootInput(0, a); e.SetRootInput(0, a);
+					f.SetRootInput(1, hi); e.SetRootInput(1, hi);
+					f.SetRootInput(2, lo); e.SetRootInput(2, lo);
+					f.SetRootInput(3, w); e.SetRootInput(3, w);
+					f.SetRootInput(4, clk); e.SetRootInput(4, clk);
+				});
+
+			// 11. 3-driver conflict (Z + 0 + 1) on 1-bit and 128-bit pins
+			var conf3 = TestCircuitHelper.MakeCustomChip("EV_CONF3",
+				new[] { TestCircuitHelper.Pin("A", 1, 1), TestCircuitHelper.Pin("B", 2, 1), TestCircuitHelper.Pin("C", 3, 1) },
+				new[] { TestCircuitHelper.Pin("O", 4, 1) },
+				Array.Empty<SubChipDescription>(),
+				new[] { TestCircuitHelper.Wire(1, 0, 4, 0), TestCircuitHelper.Wire(2, 0, 4, 0), TestCircuitHelper.Wire(3, 0, 4, 0) });
+			AssertEventDrivenMatchesFullStep("3-driver conflict 1-bit", conf3, 500, (t, f, e) =>
+			{
+				// Z + 0 + 1 triggers conflict on non-first drivers
+				uint a = 0, aT = 1, b = 0, bT = 0, c = 1, cT = 0;
+				if (t >= 200 && t < 350) { a = 1; aT = 0; b = 1; bT = 0; c = 1; cT = 0; }
+				f.SetRootInput(0, a, aT); e.SetRootInput(0, a, aT);
+				f.SetRootInput(1, b, bT); e.SetRootInput(1, b, bT);
+				f.SetRootInput(2, c, cT); e.SetRootInput(2, c, cT);
+			}, checkDeterministic: false);
+
+			var conf3Wide = TestCircuitHelper.MakeCustomChip("EV_CONF3_128",
+				new[] { TestCircuitHelper.Pin("A", 1, 128), TestCircuitHelper.Pin("B", 2, 128), TestCircuitHelper.Pin("C", 3, 128) },
+				new[] { TestCircuitHelper.Pin("O", 4, 128) },
+				Array.Empty<SubChipDescription>(),
+				new[] { TestCircuitHelper.Wire(1, 0, 4, 0), TestCircuitHelper.Wire(2, 0, 4, 0), TestCircuitHelper.Wire(3, 0, 4, 0) });
+			ulong[] wZero = { 0UL, 0UL };
+			ulong[] wAll = { ulong.MaxValue, ulong.MaxValue };
+			ulong[] wBit65 = { 0UL, 2UL };
+			AssertEventDrivenMatchesFullStep("3-driver conflict 128-bit", conf3Wide, 200, (t, f, e) =>
+			{
+				f.SetRootInputWide(0, wZero, wAll);   e.SetRootInputWide(0, wZero, wAll);
+				f.SetRootInputWide(1, wZero, wZero);  e.SetRootInputWide(1, wZero, wZero);
+				f.SetRootInputWide(2, wBit65, wZero); e.SetRootInputWide(2, wBit65, wZero);
+			}, checkDeterministic: false);
+		}
+
+		[Test]
+		public void CompiledSim_EventDriven_IdleRam16_FastAndZeroAlloc()
+		{
+			SubChipDescription[] ram16Subs = Enumerable.Range(0, 16)
+				.Select(i => TestCircuitHelper.Sub("RAM-sync", i + 1))
+				.ToArray();
+			ChipDescription ram16 = TestCircuitHelper.MakeCustomChip("EV_RAM16", null, null, ram16Subs, null);
+
+			CompiledSim sim = CompiledSim.Compile(ram16, library, useLutCollapse: false);
+			sim.UseEventDriven = true;
+			sim.ZeroAllRamChips();
+			SimAudio audio = new();
+
+			// Warmup past init & any tick-2 backward edges
+			for (int i = 0; i < 10; i++) sim.Step(audio);
+
+			long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+			System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+			const int steps = 10000;
+			for (int i = 0; i < steps; i++) sim.Step(audio);
+			sw.Stop();
+			long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+
+			double usPerStep = sw.Elapsed.TotalMilliseconds * 1000.0 / steps;
+			TestContext.WriteLine($"Idle 16x RAM-sync (event-driven, {sim.ChipCount} nodes): {usPerStep:F3} us/step, alloc={allocAfter - allocBefore - 40} B");
+			Assert.Less(usPerStep, 5.0, "Idle 16x RAM-sync event-driven step must be < 5 us/step");
+
+			// Measure allocation cleanly without Stopwatch object
+			allocBefore = GC.GetAllocatedBytesForCurrentThread();
+			for (int i = 0; i < 1000; i++) sim.Step(audio);
+			allocAfter = GC.GetAllocatedBytesForCurrentThread();
+			Assert.AreEqual(0L, allocAfter - allocBefore, "Idle 16x RAM-sync event-driven step must allocate 0 bytes");
+		}
 	}
 }

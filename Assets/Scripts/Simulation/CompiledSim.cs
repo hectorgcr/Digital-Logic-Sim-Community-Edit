@@ -94,8 +94,8 @@ namespace DLS.Simulation
 		// ---- Optional diagnostics ----
 		public bool HasObservedLutTriState { get; private set; }
 
-		// ---- Event-driven evaluation flag (populated in T12) ----
-		public bool UseEventDriven;
+		// ---- Event-driven evaluation flag (T12) ----
+		public bool UseEventDriven = true;
 
 		// CSR push adjacency: output pin -> consumer chips (populated during Compile for T12).
 		internal int[] PinConsumerStart;

@@ -122,6 +122,27 @@ namespace DLS.Tests.Editor
 			ChipDescription ram64 = TestCircuitHelper.MakeCustomChip("BENCH_RAM64", null, null, ram64Subs, null);
 			BenchCompiled("CompiledSim 64x RAM-sync (no LUT)", ram64, library, 10, audio, useLutCollapse: false, eventDriven: false);
 			BenchCompiled("CompiledSim 64x RAM-sync (LUT)", ram64, library, 10, audio, useLutCollapse: true, eventDriven: false);
+
+			// 7. T12 Event-driven benchmarks (idle vs active clock)
+			BenchCompiled("EventDriven 16x RAM-sync idle (no LUT)", ram16, library, 5000, audio, useLutCollapse: false, eventDriven: true);
+			BenchCompiled("EventDriven 16x RAM-sync idle (LUT)", ram16, library, 5000, audio, useLutCollapse: true, eventDriven: true);
+			BenchCompiled("EventDriven 64x RAM-sync idle (no LUT)", ram64, library, 5000, audio, useLutCollapse: false, eventDriven: true);
+			BenchCompiled("EventDriven 64x RAM-sync idle (LUT)", ram64, library, 5000, audio, useLutCollapse: true, eventDriven: true);
+
+			// Active clock driving a 16x RAM-sync bank (toggles CLK pin every step)
+			var ramSyncDesc = library.GetChipDescription("RAM-sync");
+			var clkDesc = library.GetChipDescription(ChipTypeHelper.GetName(ChipType.Clock));
+			List<SubChipDescription> activeSubs = new() { TestCircuitHelper.Sub(ChipTypeHelper.GetName(ChipType.Clock), 100) };
+			List<WireDescription> activeWires = new();
+			for (int i = 0; i < 16; i++)
+			{
+				activeSubs.Add(TestCircuitHelper.Sub("RAM-sync", i + 1));
+				activeWires.Add(TestCircuitHelper.Wire(100, clkDesc.OutputPins[0].ID, i + 1, ramSyncDesc.InputPins[1].ID));
+			}
+			ChipDescription ram16Clk = TestCircuitHelper.MakeCustomChip("BENCH_RAM16_CLK", null, null, activeSubs.ToArray(), activeWires.ToArray());
+			Simulator.stepsPerClockTransition = 1;
+			BenchCompiled("EventDriven 16x RAM-sync active clk (no LUT)", ram16Clk, library, 50, audio, useLutCollapse: false, eventDriven: true);
+			BenchCompiled("EventDriven 16x RAM-sync active clk (LUT)", ram16Clk, library, 50, audio, useLutCollapse: true, eventDriven: true);
 		}
 
 		static void BenchBuildAndStep(string label, ChipDescription desc, ChipLibrary library, int steps, SimAudio audio)
@@ -158,9 +179,8 @@ namespace DLS.Tests.Editor
 			swBuild.Stop();
 			long memAfter = GC.GetTotalMemory(true);
 
-			// Warmup
-			sim.Step(audio);
-			sim.Step(audio);
+			// Warmup past init and tick-2 backward edge propagation
+			for (int i = 0; i < 6; i++) sim.Step(audio);
 
 			long allocBefore = GC.GetAllocatedBytesForCurrentThread();
 			Stopwatch swStep = Stopwatch.StartNew();
@@ -169,8 +189,7 @@ namespace DLS.Tests.Editor
 			long allocAfter = GC.GetAllocatedBytesForCurrentThread();
 
 			double usPerStep = swStep.Elapsed.TotalMilliseconds * 1000.0 / steps;
-			// Subtract Stopwatch allocation (40 B) if comparing against GC.GetAllocatedBytesForCurrentThread inside tests
-			TestContext.WriteLine($"[BENCH] {label}: nodes={sim.ChipCount}, pins={sim.PinCount}, luts={sim.Luts.Length}, build={swBuild.Elapsed.TotalMilliseconds:F2} ms, memDelta={(memAfter - memBefore) / (1024.0 * 1024.0):F2} MiB, step={usPerStep:F2} us/step ({steps} steps), alloc={allocAfter - allocBefore} B");
+			TestContext.WriteLine($"[BENCH] {label}: nodes={sim.ChipCount}, pins={sim.PinCount}, luts={sim.Luts.Length}, build={swBuild.Elapsed.TotalMilliseconds:F2} ms, memDelta={(memAfter - memBefore) / (1024.0 * 1024.0):F2} MiB, step={usPerStep:F3} us/step ({steps} steps), alloc={allocAfter - allocBefore} B");
 		}
 	}
 }
