@@ -73,17 +73,13 @@ namespace DLS.Simulation
 			simulationFrame++; //
 
 			// Step 1) Get player-controlled input states and copy values to the sim
-			foreach (DevPinInstance input in inputPins)
+			for (int i = 0; i < inputPins.Length; i++)
 			{
-				try
+				DevPinInstance input = inputPins[i];
+				if (input.Pin.TryGetCachedSimPin(rootSimChip, out SimPin simPin))
 				{
-					SimPin simPin = rootSimChip.GetSimPinFromAddress(input.Pin.Address);
 					input.Pin.State.CopyFrom(in input.Pin.PlayerInputState);
 					simPin.State.CopyFrom(in input.Pin.PlayerInputState);
-				}
-				catch (Exception)
-				{
-					// Possible for sim to be temporarily out of sync since running on separate threads, so just ignore failure to find pin.
 				}
 			}
 			
@@ -171,6 +167,12 @@ namespace DLS.Simulation
 			SimChip[] subChips = chip.SubChips;
 			int numRemaining = subChips.Length;
 
+			if (numRemaining > 32)
+			{
+				StepChipReorderFast(subChips);
+				return;
+			}
+
 			while (numRemaining > 0)
 			{
 				int nextSubChipIndex = ChooseNextSubChip(subChips, numRemaining);
@@ -178,17 +180,123 @@ namespace DLS.Simulation
 
 				// "Remove" the chosen subchip from remaining sub chips.
 				// This is done by moving it to the end of the array and reducing the length of the span by one.
-				// This also places the subchip into (reverse) order, so that the traversal order need to be determined again on the next pass.
+				// This also places the subchip into (reverse) order, so that the traversal order need not be determined again on the next pass.
 				(subChips[nextSubChipIndex], subChips[numRemaining - 1]) = (subChips[numRemaining - 1], subChips[nextSubChipIndex]);
 				numRemaining--;
 
 				// Process chosen subchip
 				if (nextSubChip.ChipType == ChipType.Custom) StepChipReorder(nextSubChip); // Recursively process custom chip
-				else ProcessBuiltinChip(nextSubChip); // We've reached a built-in chip, so process it directly 
+				else ProcessBuiltinChip(nextSubChip); // We've reached a built-in chip, so process it directly
 
 				// Step 3) Forward the outputs of the processed subchip to connected pins
 				nextSubChip.Sim_PropagateOutputs();
 			}
+		}
+
+		static void StepChipReorderFast(SimChip[] subChips)
+		{
+			int n = subChips.Length;
+			Dictionary<SimChip, int> origIndex = new(n);
+			bool[] visited = new bool[n];
+			bool[] queued = new bool[n];
+			bool[] isBus = new bool[n];
+			int[] poolPos = new int[n];
+			int[] nonBusPool = new int[n];
+			int nonBusCount = 0;
+			int[] busPool = new int[n];
+			int busCount = 0;
+			Queue<int> readyQueue = new();
+
+			for (int i = 0; i < n; i++)
+			{
+				SimChip sc = subChips[i];
+				origIndex[sc] = i;
+				bool bus = ChipTypeHelper.IsBusOriginType(sc.ChipType);
+				isBus[i] = bus;
+				if (bus)
+				{
+					poolPos[i] = busCount;
+					busPool[busCount++] = i;
+				}
+				else
+				{
+					poolPos[i] = nonBusCount;
+					nonBusPool[nonBusCount++] = i;
+				}
+
+				if (sc.Sim_IsReady())
+				{
+					queued[i] = true;
+					readyQueue.Enqueue(i);
+				}
+			}
+
+			SimChip[] ordered = new SimChip[n];
+			int writePos = n;
+
+			void RemoveFromPool(int idx)
+			{
+				int pos = poolPos[idx];
+				if (isBus[idx])
+				{
+					int last = busPool[--busCount];
+					busPool[pos] = last;
+					poolPos[last] = pos;
+				}
+				else
+				{
+					int last = nonBusPool[--nonBusCount];
+					nonBusPool[pos] = last;
+					poolPos[last] = pos;
+				}
+			}
+
+			while (writePos > 0)
+			{
+				int nextIdx;
+				if (readyQueue.Count > 0)
+				{
+					nextIdx = readyQueue.Dequeue();
+					if (visited[nextIdx]) continue;
+				}
+				else if (nonBusCount > 0)
+				{
+					nextIdx = nonBusPool[rng.Next(0, nonBusCount)];
+				}
+				else
+				{
+					nextIdx = busPool[rng.Next(0, busCount)];
+				}
+
+				visited[nextIdx] = true;
+				RemoveFromPool(nextIdx);
+
+				SimChip nextSubChip = subChips[nextIdx];
+				ordered[--writePos] = nextSubChip;
+
+				if (nextSubChip.ChipType == ChipType.Custom) StepChipReorder(nextSubChip);
+				else ProcessBuiltinChip(nextSubChip);
+
+				nextSubChip.Sim_PropagateOutputs();
+
+				SimPin[] outputs = nextSubChip.OutputPins;
+				for (int o = 0; o < outputs.Length; o++)
+				{
+					SimPin[] targets = outputs[o].ConnectedTargetPins;
+					for (int t = 0; t < targets.Length; t++)
+					{
+						SimPin target = targets[t];
+						if (!target.isInput || target.parentChip == null) continue;
+						if (origIndex.TryGetValue(target.parentChip, out int ti) && !visited[ti] && !queued[ti] && target.parentChip.Sim_IsReady())
+						{
+							queued[ti] = true;
+							readyQueue.Enqueue(ti);
+						}
+					}
+				}
+			}
+
+			Array.Copy(ordered, subChips, n);
 		}
 
 		static int ChooseNextSubChip(SimChip[] subChips, int num)
@@ -702,6 +810,24 @@ namespace DLS.Simulation
 			return simChip;
 		}
 
+		sealed class BuildWiringScratch
+		{
+			public readonly List<(SimPin src, SimPin dst, SimChip dstChip)> Edges = new();
+			public readonly Dictionary<SimPin, int> Fanout = new();
+			public readonly Dictionary<SimPin, int> WriteCursor = new();
+			public readonly Dictionary<int, SimChip> SubById = new();
+
+			public void Clear()
+			{
+				Edges.Clear();
+				Fanout.Clear();
+				WriteCursor.Clear();
+				SubById.Clear();
+			}
+		}
+
+		[ThreadStatic] static BuildWiringScratch buildScratch;
+
 		// Recursively build full representation of chip from its description for simulation.
 		static SimChip BuildSimChipRecursive(ChipDescription chipDesc, ChipLibrary library, int subChipID, uint[] internalState)
 		{
@@ -718,14 +844,121 @@ namespace DLS.Simulation
 
 			SimChip simChip = new(chipDesc, subChipID, internalState, subchips);
 
-
-			// Create connections
-			for (int i = 0; i < chipDesc.Wires.Length; i++)
+			// Two-pass O(W) wiring to avoid O(N) lookups and O(fanout^2) Array.Resize churn.
+			int wireCount = chipDesc.Wires.Length;
+			if (wireCount > 0)
 			{
-				simChip.AddConnection(chipDesc.Wires[i].SourcePinAddress, chipDesc.Wires[i].TargetPinAddress);
+				BuildWiringScratch scratch = buildScratch ??= new BuildWiringScratch();
+				scratch.Clear();
+
+				bool useDict = subchips.Length >= 8;
+				if (useDict)
+				{
+					for (int i = 0; i < subchips.Length; i++)
+					{
+						scratch.SubById[subchips[i].ID] = subchips[i];
+					}
+				}
+
+				for (int i = 0; i < wireCount; i++)
+				{
+					WireDescription w = chipDesc.Wires[i];
+					if (!ResolvePinLocal(simChip, subchips, useDict ? scratch.SubById : null, w.SourcePinAddress, out SimPin src, out _))
+						continue;
+					if (!ResolvePinLocal(simChip, subchips, useDict ? scratch.SubById : null, w.TargetPinAddress, out SimPin dst, out SimChip dstChip))
+						continue;
+
+					scratch.Edges.Add((src, dst, dstChip));
+					scratch.Fanout.TryGetValue(src, out int c);
+					scratch.Fanout[src] = c + 1;
+				}
+
+				foreach (var kvp in scratch.Fanout)
+				{
+					kvp.Key.ConnectedTargetPins = new SimPin[kvp.Value];
+				}
+
+				for (int i = 0; i < scratch.Edges.Count; i++)
+				{
+					var (src, dst, dstChip) = scratch.Edges[i];
+					scratch.WriteCursor.TryGetValue(src, out int cursor);
+					src.ConnectedTargetPins[cursor] = dst;
+					scratch.WriteCursor[src] = cursor + 1;
+
+					dst.numInputConnections++;
+					if (dst.numInputConnections == 1 && dstChip != null)
+					{
+						dstChip.numConnectedInputs++;
+					}
+				}
 			}
 
 			return simChip;
+		}
+
+		static bool ResolvePinLocal(SimChip parent, SimChip[] subchips, Dictionary<int, SimChip> subById, PinAddress address, out SimPin foundPin, out SimChip foundChip)
+		{
+			SimChip sub = null;
+			if (subById != null)
+			{
+				subById.TryGetValue(address.PinOwnerID, out sub);
+			}
+			else
+			{
+				for (int i = 0; i < subchips.Length; i++)
+				{
+					if (subchips[i].ID == address.PinOwnerID)
+					{
+						sub = subchips[i];
+						break;
+					}
+				}
+			}
+
+			if (sub != null)
+			{
+				for (int i = 0; i < sub.InputPins.Length; i++)
+				{
+					if (sub.InputPins[i].ID == address.PinID)
+					{
+						foundPin = sub.InputPins[i];
+						foundChip = sub;
+						return true;
+					}
+				}
+				for (int i = 0; i < sub.OutputPins.Length; i++)
+				{
+					if (sub.OutputPins[i].ID == address.PinID)
+					{
+						foundPin = sub.OutputPins[i];
+						foundChip = sub;
+						return true;
+					}
+				}
+			}
+
+			for (int i = 0; i < parent.InputPins.Length; i++)
+			{
+				if (parent.InputPins[i].ID == address.PinOwnerID)
+				{
+					foundPin = parent.InputPins[i];
+					foundChip = null;
+					return true;
+				}
+			}
+			for (int i = 0; i < parent.OutputPins.Length; i++)
+			{
+				if (parent.OutputPins[i].ID == address.PinOwnerID)
+				{
+					foundPin = parent.OutputPins[i];
+					foundChip = null;
+					return true;
+				}
+			}
+
+			foundPin = null;
+			foundChip = null;
+			return false;
 		}
 
 		public static void AddPin(SimChip simChip, int pinID, bool isInputPin, PinBitCount pinBitCount)

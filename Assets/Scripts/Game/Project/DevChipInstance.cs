@@ -12,6 +12,8 @@ namespace DLS.Game
 	{
 		public readonly List<IMoveable> Elements = new();
 		public readonly List<WireInstance> Wires = new();
+		readonly Dictionary<int, IMoveable> elementsByID = new();
+		readonly object elementsLock = new();
 
 		public readonly UndoController UndoController;
 
@@ -255,14 +257,23 @@ namespace DLS.Game
 
 		void AddElement(IMoveable element)
 		{
-			Elements.Add(element);
+			lock (elementsLock)
+			{
+				Elements.Add(element);
+				elementsByID[element.ID] = element;
+			}
 			elementsModifiedSinceLastArrayUpdate = true;
 		}
 
 		void RemoveElement(IMoveable element)
 		{
 			elementsModifiedSinceLastArrayUpdate = true;
-			bool success = Elements.Remove(element);
+			bool success;
+			lock (elementsLock)
+			{
+				success = Elements.Remove(element);
+				elementsByID.Remove(element.ID);
+			}
 			Debug.Assert(success, "Trying to delete element that was already deleted?");
 		}
 
@@ -410,11 +421,11 @@ namespace DLS.Game
 
 		public bool TryGetSubChipByID(int id, out SubChipInstance subchip)
 		{
-			foreach (IMoveable element in Elements)
+			lock (elementsLock)
 			{
-				if (element.ID == id)
+				if (elementsByID.TryGetValue(id, out IMoveable element) && element is SubChipInstance s)
 				{
-					subchip = (SubChipInstance)element;
+					subchip = s;
 					return true;
 				}
 			}
@@ -429,37 +440,42 @@ namespace DLS.Game
 		{
 			try
 			{
-				foreach (IMoveable element in Elements)
+				for (int e = 0; e < Elements.Count; e++)
 				{
+					IMoveable element = Elements[e];
 					if (element is DevPinInstance devPin)
 					{
 						if (devPin.IsInputPin && !updateInputPins) continue;
 
-						SimPin simPin = simChip.GetSimPinFromAddress(devPin.Pin.Address);
+						if (!devPin.Pin.TryGetCachedSimPin(simChip, out SimPin simPin)) continue;
 						devPin.Pin.State.CopyFrom(in simPin.State);
 
 						if (devPin.IsInputPin || simPin.latestSourceID == -1) continue;
 
 						// Output pins get colour from whichever pin they last received a signal
-						PinInstance colSource = TryFindPinFromSimPinSource(simChip, simPin);
-						devPin.Pin.Colour = colSource.Colour;
+						if (TryFindPinFromSimPinSource(simChip, simPin, out PinInstance colSource))
+						{
+							devPin.Pin.Colour = colSource.Colour;
+						}
 					}
 					// -- Subchip --
 					else if (element is SubChipInstance subChip)
 					{
-						// Update the state of each output pin on the subchip to match the state of corresponding pin in the simulation
-						foreach (PinInstance subChipOutputPin in subChip.OutputPins)
+						bool isBus = ChipTypeHelper.IsBusOriginType(subChip.ChipType);
+						PinInstance[] outs = subChip.OutputPins;
+						for (int o = 0; o < outs.Length; o++)
 						{
-							SimPin simPin = simChip.GetSimPinFromAddress(subChipOutputPin.Address);
+							PinInstance subChipOutputPin = outs[o];
+							if (!subChipOutputPin.TryGetCachedSimPin(simChip, out SimPin simPin)) continue;
 							subChipOutputPin.State.CopyFrom(in simPin.State);
 
 							// If is bus, copy colour from the input source
-							if (ChipTypeHelper.IsBusOriginType(subChip.ChipType))
+							if (isBus && subChip.InputPins[0].TryGetCachedSimPin(simChip, out SimPin simInputPin) && simInputPin.latestSourceID != -1)
 							{
-								SimPin simInputPin = simChip.GetSimPinFromAddress(subChip.InputPins[0].Address);
-								if (simInputPin.latestSourceID == -1) continue;
-								PinInstance colSource = TryFindPinFromSimPinSource(simChip, simInputPin);
-								subChipOutputPin.Colour = colSource.Colour;
+								if (TryFindPinFromSimPinSource(simChip, simInputPin, out PinInstance colSource))
+								{
+									subChipOutputPin.Colour = colSource.Colour;
+								}
 							}
 						}
 					}
@@ -475,18 +491,45 @@ namespace DLS.Game
 			}
 		}
 
-		PinInstance TryFindPinFromSimPinSource(SimChip simChip, SimPin simPin)
+		bool TryFindPinFromSimPinSource(SimChip simChip, SimPin simPin, out PinInstance colSource)
 		{
 			PinAddress srcAddress;
 			// Is dev pin, so here the SimPin's ID refers to the devpin
 			if (simPin.latestSourceParentChipID == simChip.ID) srcAddress = new PinAddress(simPin.latestSourceID, 0);
 			else srcAddress = new PinAddress(simPin.latestSourceParentChipID, simPin.latestSourceID); // subchip pin
 
-			if (TryFindPin(srcAddress, out PinInstance colSource)) return colSource;
-			throw new Exception($"Failed to find colour source: pinID: {srcAddress.PinID}  pinOwnerID: {srcAddress.PinOwnerID}");
+			return TryFindPin(srcAddress, out colSource);
 		}
 
-		public bool TryFindPin(PinAddress address, out PinInstance pinInstance) => TryFindPin(Elements, address, out pinInstance);
+		public bool TryFindPin(PinAddress address, out PinInstance pinInstance)
+		{
+			lock (elementsLock)
+			{
+				if (elementsByID.TryGetValue(address.PinOwnerID, out IMoveable element))
+				{
+					if (element is SubChipInstance subchip)
+					{
+						PinInstance[] pins = subchip.AllPins;
+						for (int i = 0; i < pins.Length; i++)
+						{
+							if (PinAddress.Equals(pins[i].Address, address))
+							{
+								pinInstance = pins[i];
+								return true;
+							}
+						}
+					}
+					else if (element is DevPinInstance devPin && PinAddress.Equals(devPin.Pin.Address, address))
+					{
+						pinInstance = devPin.Pin;
+						return true;
+					}
+				}
+			}
+
+			pinInstance = null;
+			return false;
+		}
 
 		public static bool TryFindPin(List<IMoveable> elements, PinAddress address, out PinInstance pinInstance)
 		{

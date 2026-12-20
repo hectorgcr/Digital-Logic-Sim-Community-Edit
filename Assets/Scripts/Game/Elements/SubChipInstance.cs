@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using DLS.Description;
 using DLS.Graphics;
 using DLS.SaveSystem;
+using DLS.Simulation;
 using Seb.Helpers;
 using Seb.Types;
 using Seb.Vis;
@@ -32,6 +33,8 @@ namespace DLS.Game
 		public readonly PinInstance[] OutputPins;
 		public string Label;
 		public bool HasCustomLayout;
+		internal SimChip cachedSimChip;
+		internal SimChip cachedSimChipScope;
 
 		public SubChipInstance(ChipDescription description, SubChipDescription subChipDesc)
 		{

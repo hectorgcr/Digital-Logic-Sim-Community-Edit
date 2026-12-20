@@ -1179,5 +1179,43 @@ namespace DLS.Tests.Editor
 			devChip.UndoController.TryRedo(); // nothing left to redo
 			Assert.AreEqual(new Vector2(999, 0), s1.Position);
 		}
+
+		[Test]
+		public void LargeGraph_BuildAndReorderStress()
+		{
+			string nandName = ChipTypeHelper.GetName(ChipType.Nand);
+			string clkName = ChipTypeHelper.GetName(ChipType.Clock);
+
+			// 1 clock driving 2,000 NANDs arranged as 1,000 SR latches (exercises two-pass wiring + StepChipReorderFast cycle pools)
+			const int latchCount = 1000;
+			var subs = new SubChipDescription[1 + latchCount * 2];
+			var wires = new List<WireDescription>(latchCount * 6);
+			subs[0] = TestCircuitHelper.Sub(clkName, 1);
+
+			for (int i = 0; i < latchCount; i++)
+			{
+				int a = 10 + i * 2;
+				int b = a + 1;
+				subs[1 + i * 2] = TestCircuitHelper.Sub(nandName, a);
+				subs[2 + i * 2] = TestCircuitHelper.Sub(nandName, b);
+				wires.Add(TestCircuitHelper.Wire(1, 0, a, 0));
+				wires.Add(TestCircuitHelper.Wire(1, 0, b, 1));
+				wires.Add(TestCircuitHelper.Wire(a, 2, b, 0));
+				wires.Add(TestCircuitHelper.Wire(b, 2, a, 1));
+			}
+
+			var big = TestCircuitHelper.MakeCustomChip("STRESS_2001", null, null, subs, wires.ToArray());
+			var sw = System.Diagnostics.Stopwatch.StartNew();
+			SimChip sim = Simulator.BuildSimChip(big, library);
+			long buildMs = sw.ElapsedMilliseconds;
+			sw.Restart();
+			TestCircuitHelper.StepMany(sim, 2);
+			long stepMs = sw.ElapsedMilliseconds;
+			TestContext.WriteLine($"2001-subchip 1000-latch: build={buildMs} ms, reorder+step={stepMs} ms");
+
+			Assert.IsTrue(sim.TryGetSubChipFromID(10 + 999 * 2).success);
+			Assert.IsFalse(sim.TryGetSubChipFromID(999999).success);
+			Assert.AreEqual(latchCount * 2, sim.GetSubChipFromID(1).OutputPins[0].ConnectedTargetPins.Length);
+		}
 	}
 }
